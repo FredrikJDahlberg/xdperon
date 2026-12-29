@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Runs xdperon-ping between two network namespaces joined by a veth pair, over every mix of transports. It checks that
+# datagrams get through and that the interface is left clean; veth's latency says nothing about a real network's.
+# Needs root: `make check` runs it in a container.
+set -euo pipefail
+
+PING="${1:?usage: namespaces.sh <xdperon-ping>}"
+OUT="$(mktemp -d)"
+PONG=
+
+cleanup() {
+    [[ -z "${PONG}" ]] || kill "${PONG}" 2>/dev/null || true
+    ip netns del xdperon-a 2>/dev/null || true
+    ip netns del xdperon-b 2>/dev/null || true
+    rm -rf "${OUT}"
+}
+trap cleanup EXIT
+
+ip netns add xdperon-a
+ip netns add xdperon-b
+ip link add veth-a netns xdperon-a type veth peer name veth-b netns xdperon-b
+ip -n xdperon-a addr add 10.99.0.1/24 dev veth-a
+ip -n xdperon-b addr add 10.99.0.2/24 dev veth-b
+ip -n xdperon-a link set veth-a up
+ip -n xdperon-b link set veth-b up
+
+fail() {
+    echo "FAILED: $1"
+    cat "${OUT}"/*
+    exit 1
+}
+
+# run <name> <pong options> <ping options>
+run() {
+    local name="$1" pong_options="$2" ping_options="$3"
+    rm -f "${OUT}"/*
+    # shellcheck disable=SC2086 # the options are lists
+    ip netns exec xdperon-b "${PING}" pong --interface veth-b ${pong_options} >"${OUT}/pong" 2>&1 &
+    PONG=$!
+    for _ in $(seq 50); do
+        grep -q ready "${OUT}/pong" && break
+        sleep 0.1
+    done
+    grep -q ready "${OUT}/pong" || fail "${name}: pong did not start"
+    # shellcheck disable=SC2086
+    ip netns exec xdperon-a "${PING}" ping --interface veth-a --peer 10.99.0.2 --seconds 1 --warmup 1 \
+        ${ping_options} >"${OUT}/ping" 2>&1 || fail "${name}: ping"
+    kill "${PONG}"
+    wait "${PONG}" || fail "${name}: pong's exit"
+    PONG=
+    grep -qE 'sent [1-9][0-9]*, lost 0, reordered 0, duplicated 0' "${OUT}/ping" || fail "${name}: datagrams missing"
+    if ip -n xdperon-a link show veth-a | grep -q prog/xdp || ip -n xdperon-b link show veth-b | grep -q prog/xdp; then
+        fail "${name}: an XDP program was left attached"
+    fi
+    printf '%-28s %s\n' "${name}" "$(grep latency "${OUT}/ping")"
+}
+
+# The open-loop rate is low enough for a virtual machine's pauses of tens of milliseconds to lose nothing.
+run "udp"                     "--transport udp"                 "--transport udp"
+run "udp at 5k/s"             "--transport udp"                 "--transport udp --rate 5000"
+run "xdp"                     "--transport xdp"                 "--transport xdp"
+run "xdp at 5k/s"             "--transport xdp"                 "--transport xdp --rate 5000"
+run "xdp, busy poll"          "--transport xdp --busy-poll 20"  "--transport xdp --busy-poll 20"
+run "xdp, generic"            "--transport xdp --generic-xdp"   "--transport xdp --generic-xdp"
+run "xdp ping, udp pong"      "--transport udp"                 "--transport xdp"
+run "udp ping, xdp pong"      "--transport xdp"                 "--transport udp"
+run "xdp, 1458 bytes"         "--transport xdp"                 "--transport xdp --size 1458"
+run "xdp, 24 bytes"           "--transport xdp"                 "--transport xdp --size 24"
+
+# A program already on the interface must be left alone.
+ip netns exec xdperon-b "${PING}" pong --interface veth-b --transport xdp >"${OUT}/pong" 2>&1 &
+PONG=$!
+sleep 1
+if ip netns exec xdperon-b "${PING}" pong --interface veth-b --transport xdp --port 40102 >"${OUT}/second" 2>&1; then
+    fail "a second program replaced the first"
+fi
+# The kernel removes the program even when the process has no chance to.
+kill -9 "${PONG}"
+wait "${PONG}" 2>/dev/null || true
+PONG=
+sleep 0.5
+if ip -n xdperon-b link show veth-b | grep -q prog/xdp; then
+    fail "the program outlived a killed process"
+fi
+echo "namespace tests passed"

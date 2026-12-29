@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+// Redirects UDP datagrams for registered ports to the AF_XDP socket of the queue they arrived on. Everything else,
+// and anything arriving on a queue without a socket, goes on to the kernel.
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/in.h>
+#include <linux/ip.h>
+#include <linux/udp.h>
+
+#include <bpf/bpf_endian.h>
+#include <bpf/bpf_helpers.h>
+
+#define MAX_QUEUES 256
+#define IP_FRAGMENT_MASK 0x3fff // more-fragments and the offset
+
+struct
+{
+    __uint(type, BPF_MAP_TYPE_XSKMAP);
+    __uint(max_entries, MAX_QUEUES);
+    __type(key, __u32);
+    __type(value, __u32);
+} sockets SEC(".maps");
+
+// Destination ports to redirect, in network byte order.
+struct
+{
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 64);
+    __type(key, __u16);
+    __type(value, __u8);
+} ports SEC(".maps");
+
+// Datagrams for a registered port, by the queue they arrived on: shows where RSS puts a flow.
+struct
+{
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, MAX_QUEUES);
+    __type(key, __u32);
+    __type(value, __u64);
+} arrivals SEC(".maps");
+
+SEC("xdp")
+int xdperon(struct xdp_md* ctx)
+{
+    void* data = (void*)(long)ctx->data;
+    void* end = (void*)(long)ctx->data_end;
+
+    const struct ethhdr* eth = data;
+    const struct iphdr* ip = (const void*)(eth + 1);
+    const struct udphdr* udp = (const void*)(ip + 1);
+    if ((const void*)(udp + 1) > end || eth->h_proto != bpf_htons(ETH_P_IP) || ip->version != 4 || ip->ihl != 5 ||
+        ip->protocol != IPPROTO_UDP || (ip->frag_off & bpf_htons(IP_FRAGMENT_MASK)) != 0)
+    {
+        return XDP_PASS;
+    }
+
+    const __u16 port = udp->dest;
+    if (!bpf_map_lookup_elem(&ports, &port))
+    {
+        return XDP_PASS;
+    }
+
+    const __u32 queue = ctx->rx_queue_index;
+    __u64* count = bpf_map_lookup_elem(&arrivals, &queue);
+    if (count)
+    {
+        ++*count;
+    }
+    return bpf_redirect_map(&sockets, queue, XDP_PASS);
+}
+
+char LICENSE[] SEC("license") = "Dual BSD/GPL";
