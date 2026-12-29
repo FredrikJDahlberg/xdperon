@@ -31,6 +31,7 @@
 enum
 {
     IP_AND_UDP_LENGTH = 28,
+    SOCKET_ACTIVE_MS = 1000, // well above the 100 to 200 ms between Aeron's heartbeats and status messages
     MAX_FRAME_PAYLOAD = 3400 // what fits a 4,096-byte frame with the kernel's headroom, and Aeron's MTU lengths
 };
 
@@ -43,14 +44,15 @@ struct owner
     void* clientd;
     int64_t bytes;
     int datagrams;
-    int kernel_channels; // that receive through their socket too
+    int kernel_channels;     // left to Aeron's UDP transport
+    int64_t active_until_ms; // while the socket of a channel on AF_XDP is active
 };
 
 // In a transport's bindings_clientd. A transport without one is left to Aeron's UDP transport.
 struct channel
 {
     uint16_t port; // network byte order
-    bool also_kernel;
+    int64_t active_until_ms; // its socket: see receive_from_socket
     struct owner* owner;
 };
 
@@ -70,6 +72,7 @@ static struct
     uint64_t received;
     uint64_t received_by_kernel;
     uint64_t dropped;
+    uint64_t socket_checks; // of channels that AF_XDP carries
 } engine;
 
 static int64_t coarse_ms(void)
@@ -172,6 +175,7 @@ static void close_engine(void)
                (unsigned long long)engine.sent, (unsigned long long)engine.sent_by_kernel,
                (unsigned long long)engine.received, (unsigned long long)engine.received_by_kernel,
                (unsigned long long)engine.dropped);
+        printf("aeron: checked those channels' sockets %llu times\n", (unsigned long long)engine.socket_checks);
         engine.xsk->report(engine.xsk);
         fflush(stdout);
     }
@@ -251,7 +255,7 @@ static int poller_add(aeron_udp_transport_poller_t* poller, aeron_udp_channel_tr
         channel->owner = owner;
         engine.by_port[channel->port] = transport;
     }
-    if (owner && (!channel || channel->also_kernel))
+    if (owner && !channel)
     {
         ++owner->kernel_channels;
     }
@@ -266,7 +270,7 @@ static int poller_remove(aeron_udp_transport_poller_t* poller, aeron_udp_channel
     {
         engine.by_port[channel->port] = NULL;
     }
-    if (owner && (!channel || channel->also_kernel))
+    if (owner && !channel)
     {
         --owner->kernel_channels;
     }
@@ -295,19 +299,25 @@ static void on_datagram(void* context, const struct packet_address* from, const 
     ++engine.received;
 }
 
-// Called by Aeron's poller for each channel.
+// Called by Aeron's poller for each channel. One on AF_XDP gets little through its socket: what comes from this host
+// itself, on another queue or in fragments. A look costs a system call, so there is one at each tick of the coarse
+// clock, every few milliseconds, and on every pass only for a while after the socket had something. Aeron's heartbeats
+// keep it so for as long as a stream uses it.
 static int receive_from_socket(aeron_udp_channel_transport_t* transport, struct mmsghdr* messages, size_t count,
                                int64_t* bytes, aeron_udp_transport_recv_func_t receive, void* clientd)
 {
-    const struct channel* channel = transport->bindings_clientd;
-    if (channel && !channel->also_kernel && !engine.sockets_due)
+    struct channel* channel = transport->bindings_clientd;
+    if (channel && !engine.sockets_due && engine.now_ms >= channel->active_until_ms)
     {
         return 0;
     }
+    engine.socket_checks += channel != NULL;
     const int received = aeron_udp_channel_transport_recvmmsg(transport, messages, count, bytes, receive, clientd);
     if (channel && received > 0)
     {
         engine.received_by_kernel += (uint64_t)received;
+        channel->active_until_ms = engine.now_ms + SOCKET_ACTIVE_MS;
+        channel->owner->active_until_ms = channel->active_until_ms;
     }
     return received;
 }
@@ -325,8 +335,6 @@ static int poller_poll(aeron_udp_transport_poller_t* poller, struct mmsghdr* mes
     owner->receive = receive;
     owner->clientd = clientd;
 
-    // The sockets of channels on AF_XDP get only what arrives on another queue, or in fragments. A look at them at each
-    // tick of the coarse clock, every few milliseconds, is enough.
     static __thread int64_t looked_ms[2];
     int64_t* looked = &looked_ms[owner - engine.owners];
     engine.now_ms = coarse_ms();
@@ -339,7 +347,7 @@ static int poller_poll(aeron_udp_transport_poller_t* poller, struct mmsghdr* mes
     owner->datagrams = 0;
     owner->bytes = 0;
 
-    if (!engine.sockets_due && owner->kernel_channels == 0)
+    if (!engine.sockets_due && owner->kernel_channels == 0 && engine.now_ms >= owner->active_until_ms)
     {
         return datagrams;
     }
@@ -380,7 +388,6 @@ static int channel_init(aeron_udp_channel_transport_t* transport, struct sockadd
         return -1;
     }
     channel->port = local.sin_port;
-    channel->also_kernel = local.sin_addr.s_addr == INADDR_ANY;
     transport->bindings_clientd = channel;
     return 0;
 }

@@ -189,6 +189,34 @@ loopback() {
     printf '%-24s passed\n' "loopback"
 }
 
+# This host's own address is not AF_XDP's to carry either, but its channels are bound to the interface that is.
+own_address() {
+    rm -f "${OUT}"/*
+    start_driver a xdp
+    local ping='aeron:udp?endpoint=10.98.0.1:20123' pong='aeron:udp?endpoint=10.98.0.1:20124' mean
+    (in_space a "${BINARIES}/cpong" -c "${ping}" -C "${pong}") >"${OUT}/pong" 2>&1 &
+    local process=$!
+    (in_space a timeout 20 "${BINARIES}/cping" -c "${ping}" -C "${pong}" -m 1000 -w 10) >"${OUT}/ping" 2>&1 ||
+        fail "own address: ping"
+    kill -INT "${process}"
+    wait "${process}" || true
+    stop_driver a
+    mean="$(sed -n 's/^#\[Mean *= *\([0-9]*\)\..*/\1/p' "${OUT}/ping")"
+    ((mean < 1000)) || fail "own address: a round trip took ${mean} us"
+    printf '%-24s passed\n' "own address"
+}
+
+# A publication to several destinations has a socket bound to no address, as every one has with AERON_DRIVER_CONNECT
+# off. AF_XDP carries it, so its socket must not cost a system call on every pass.
+unbound() {
+    ping_pong "unbound sockets" xdp xdp 200000 100 AERON_DRIVER_CONNECT=false AERON_SHAREDNETWORK_IDLE_STRATEGY=noop
+    local side checks
+    for side in a b; do
+        checks="$(sed -n 's/^aeron: checked .* \([0-9]*\) times$/\1/p' "${OUT}/driver-${side}")"
+        ((checks < 20000)) || fail "unbound sockets: driver ${side} checked them ${checks} times"
+    done
+}
+
 # refused <name> <message> <variables...>
 refused() {
     local name="$1" message="$2"
@@ -225,6 +253,8 @@ run() {
     others)
         restart
         loopback
+        own_address
+        unbound
         refused "dedicated threads" "one thread" XDPERON_INTERFACE=veth-a AERON_THREADING_MODE=DEDICATED
         refused "no interface" "XDPERON_INTERFACE must" X=1
         refused "unknown interface" "nosuch0" XDPERON_INTERFACE=nosuch0

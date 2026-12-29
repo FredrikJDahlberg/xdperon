@@ -136,7 +136,9 @@ sudo env AERON_DRIVER_DYNAMIC_LIBRARIES=$PWD/build/libxdperon_aeron.so \
   moves to another host.
 - **The sender and receiver must share a thread**, as they share one AF_XDP socket. The threading mode `DEDICATED` is
   refused.
-- One queue, as below: datagrams that arrive on another reach the socket, which is looked at only every few milliseconds.
+- **A channel's socket is looked at every few milliseconds**, as each look is a system call, and on every pass while it
+  has something to give. So the first datagram that comes that way may wait: one from this host to its own address, or
+  one that arrives on another queue than the socket's, as below.
 - `AERON_SOCKET_SO_RCVBUF` still limits the receiver window, though AF_XDP does not use that buffer. The socket options
   for the type of service have no effect on what AF_XDP sends.
 
