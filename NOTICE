@@ -1,4 +1,5 @@
 xdperon
 Copyright 2026 Fredrik Dahlberg
 
-Licensed under the Apache License, Version 2.0 (see LICENSE).
+Licensed under the Apache License, Version 2.0 (see LICENSE), but for bpf/xdperon.bpf.c, which is under the BSD 2-Clause
+License (see bpf/LICENSE-BSD) or version 2 of the GNU General Public License.

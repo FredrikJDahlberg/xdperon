@@ -196,8 +196,9 @@ first, to put them back.
 For `xdperon-ping`: IPv4 without options, one queue, one peer on the same subnet (or `--peer-mac` with the gateway's
 address), and payloads of 24 to 1,458 bytes. Received checksums are not verified.
 
-Not tested: network cards other than ENA, and more than two hosts on a real network.
+Not tested: network cards other than ENA, and more than three hosts on a real network.
 
 ## License
 
-Apache License 2.0, see `LICENSE`.
+Apache License 2.0, see `LICENSE`. The eBPF program, `bpf/xdperon.bpf.c`, is under the BSD 2-Clause License
+(`bpf/LICENSE-BSD`) or version 2 of the GPL instead, at your choice, as it tells the kernel.

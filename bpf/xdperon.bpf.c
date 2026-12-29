@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-2-Clause OR GPL-2.0-only
+// Copyright 2026 Fredrik Dahlberg. Licensed apart from the rest of xdperon: see LICENSE-BSD beside this file, or
+// version 2 of the GNU General Public License, at your choice.
+//
 // Redirects UDP datagrams for registered addresses to the AF_XDP socket of the queue they arrived on. Everything else,
 // and anything arriving on a queue without a socket, goes on to the kernel.
 #include <linux/bpf.h>
