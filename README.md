@@ -7,6 +7,10 @@ AF_XDP for low-latency UDP on Linux, in two parts:
 - `libxdperon_aeron.so` is an AF_XDP transport for Aeron's C media driver. At 100k messages a second a round
   trip took 19 µs at p50, against 24 for the best UDP: see [With Aeron](#with-aeron).
 
+Both use eBPF: a small program, `bpf/xdperon.bpf.c`, is loaded onto the network interface at its XDP hook, where it sees
+each packet before the kernel's network stack does. It passes datagrams for xdperon's own addresses and ports to an
+AF_XDP socket and leaves all other traffic to the kernel. Everything else is ordinary C in user space.
+
 ## Results
 
 Round trips in µs between two c6in.8xlarge in one placement group, 29 December 2026, 100-byte messages, one queue, kernel
