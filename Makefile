@@ -20,12 +20,18 @@ $(BUILD)/xdperon.bpf.o: bpf/xdperon.bpf.c | $(BUILD)
 $(BUILD)/xdperon-ping: $(SOURCES) $(HEADERS) $(BUILD)/xdperon.bpf.o
 	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE -DXDP_OBJECT='"$(BUILD)/xdperon.bpf.o"' $(SOURCES) -o $@ -lxdp -lbpf
 
-# The transport for Aeron's C driver. AERON is an Aeron source tree, of the release that the driver is.
+# The transport for Aeron's C driver, and a client to measure it. AERON is an Aeron source tree, of the release that the
+# driver is, and AERON_BUILD where CMake built it.
 AERON ?= ../aeron
+AERON_BUILD ?= $(AERON)/build
 AERON_SOURCES := aeron/transport.c aeron/peers.c src/packet.c src/xsk.c
 AERON_INCLUDES := -isystem $(AERON)/aeron-client/src/main/c -isystem $(AERON)/aeron-driver/src/main/c
 
 aeron: $(BUILD)/libxdperon_aeron.so
+
+$(BUILD)/aeron-ping: aeron/ping.c src/histogram.c src/histogram.h | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE $(AERON_INCLUDES) aeron/ping.c src/histogram.c -o $@ \
+		-L$(AERON_BUILD)/lib -Wl,-rpath,$(abspath $(AERON_BUILD))/lib -laeron
 
 $(BUILD)/libxdperon_aeron.so: $(AERON_SOURCES) $(HEADERS) $(wildcard aeron/*.h) $(BUILD)/xdperon.bpf.o
 	$(CC) $(ALL_CFLAGS) -fPIC -shared -fvisibility=hidden -D_GNU_SOURCE -DXDP_OBJECT='"$(BUILD)/xdperon.bpf.o"' \

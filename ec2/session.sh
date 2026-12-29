@@ -4,6 +4,7 @@
 #   ec2/session.sh plan     what `up` would create, checked against AWS; creates nothing
 #   ec2/session.sh up       a network and two instances, set up and built
 #   ec2/session.sh run      the comparison; can be repeated
+#   ec2/session.sh aeron    Aeron over each transport: round trips at each rate, then one stream as fast as it goes
 #   ec2/session.sh down     removes what `up` created, but for its placement group, which is free
 #
 #   TYPE=c6in.8xlarge  CORES=16  AZ=us-east-1a  MINUTES=45 (the instances terminate themselves after this)
@@ -11,6 +12,8 @@
 #   ENA_DRIVER="ena_linux_3.0.0 443c002ee8f2e195457414026880806d6a91a788"   a release and commit of Amazon's driver to
 #                      build and load at `up`, for zero-copy (default: the kernel's own)
 #   ALLOW_COPY=1       run even where the driver has no zero-copy
+#   AERON="1.54.4 ae882895af221bb397874f70c426fd7d73977399"   a release and commit of Aeron to build at `up`
+#   AERON_CONFIGS="aeron-udp aeron-read aeron-dedicated aeron-dedicated-read aeron-xdp"  STREAM=20000000 (0 for none)
 set -euo pipefail
 
 export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1 AWS_PAGER=
@@ -22,6 +25,8 @@ RATES="${RATES:-100000}"
 REPEATS="${REPEATS:-5}"
 SECONDS_EACH="${SECONDS_EACH:-10}"
 CONFIGS="${CONFIGS:-udp udp-tuned udp-poll xdp xdp-poll}"
+AERON_CONFIGS="${AERON_CONFIGS:-aeron-udp aeron-read aeron-dedicated aeron-dedicated-read aeron-xdp}"
+STREAM="${STREAM:-20000000}"
 
 NAME=xdperon
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -126,6 +131,7 @@ up() {
     aws ec2 wait instance-running --instance-ids "${PING_ID}" "${PONG_ID}"
     remember PING_HOST "$(address "${PING_ID}" PublicIpAddress)"
     remember PONG_HOST "$(address "${PONG_ID}" PublicIpAddress)"
+    remember PING_IP "$(address "${PING_ID}" PrivateIpAddress)"
     remember PONG_IP "$(address "${PONG_ID}" PrivateIpAddress)"
 
     set_up "${PING_HOST}" >"${WORK}/setup-ping.log" 2>&1 &
@@ -164,6 +170,7 @@ set_up() { # set_up <public address>
             die "$1 still runs the kernel's ENA driver"
     fi
     on "$1" "sudo xdperon/ec2/host.sh setup"
+    [[ -z "${AERON:-}" ]] || on "$1" "sudo xdperon/ec2/host.sh aeron-setup ${AERON}"
 }
 
 # run_one <config> <rate> <file> [more options]: one measurement, appended to the file.
@@ -209,6 +216,49 @@ run() {
     echo "results: ${file}"
 }
 
+both() { # both <host.sh command>: on the two hosts at once
+    on "${PONG_HOST}" "sudo ${ALLOW_COPY:+XDPERON_COPY=auto} xdperon/ec2/host.sh $1" &
+    local pong=$! status=0
+    on "${PING_HOST}" "sudo ${ALLOW_COPY:+XDPERON_COPY=auto} xdperon/ec2/host.sh $1" || status=$?
+    wait "${pong}" && return "${status}"
+}
+
+aeron_one() { # aeron_one <config> <rate, or "stream"> <file>
+    local config="$1" rate="$2" file="$3" status=0
+    both "aeron-driver ${config}" >>"${file}.drivers" 2>&1 || return
+    echo "== ${config} ${rate}" | tee -a "${file}.drivers" >>"${file}"
+    if [[ "${rate}" == stream ]]; then
+        on "${PONG_HOST}" "sudo xdperon/ec2/host.sh aeron-subscribe ${PONG_IP}" &&
+            on "${PING_HOST}" "sudo xdperon/ec2/host.sh aeron-publish ${PONG_IP} ${STREAM} 100" >>"${file}" 2>&1 ||
+            status=1
+    else
+        on "${PONG_HOST}" "sudo xdperon/ec2/host.sh aeron-pong ${PONG_IP} ${PING_IP}" &&
+            on "${PING_HOST}" "sudo xdperon/ec2/host.sh aeron-ping ${PONG_IP} ${PING_IP} ${rate} ${SECONDS_EACH} 100" \
+                >>"${file}" 2>&1 || status=1
+    fi
+    both aeron-stop >>"${file}.drivers" 2>&1 || true
+    return "${status}"
+}
+
+aeron() {
+    load_state
+    local file repeat rate config rates="${RATES}"
+    file="${WORK}/aeron-$(date -u +%Y%m%dT%H%M%SZ).txt"
+    echo "# ${TYPE} ${AZ}" >"${file}"
+    [[ "${STREAM}" == 0 ]] || rates="${rates} stream"
+    for repeat in $(seq "${REPEATS}"); do
+        for rate in ${rates}; do
+            for config in ${AERON_CONFIGS}; do
+                aeron_one "${config}" "${rate}" "${file}" || die "${config} failed: see ${file} and ${file}.drivers"
+                echo "${repeat}/${REPEATS} ${rate} ${config}: $(grep -E '^(latency|Total)' "${file}" | tail -1)"
+            done
+        done
+    done
+    echo
+    "${ROOT}/ec2/summary.py" "${file}"
+    echo "results: ${file}"
+}
+
 down() {
     load_state
     local ids="${PING_ID:-} ${PONG_ID:-}"
@@ -241,6 +291,6 @@ down() {
 }
 
 case "${1:-}" in
-    plan | up | run | down) "$1" ;;
-    *) sed -n '2,14s/^# \{0,1\}//p' "$0" && exit 2 ;;
+    plan | up | run | aeron | down) "$1" ;;
+    *) sed -n '2,18s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac

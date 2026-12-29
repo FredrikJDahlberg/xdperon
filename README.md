@@ -4,8 +4,8 @@ AF_XDP for low-latency UDP on Linux, in two parts:
 
 - `xdperon-ping` measures how much AF_XDP saves: the round-trip latency of UDP datagrams between two hosts, over an
   ordinary kernel socket or over AF_XDP, with the same code around both.
-- `libxdperon_aeron.so` is an AF_XDP transport for Aeron's C media driver, at an early stage: see [With
-  Aeron](#with-aeron).
+- `libxdperon_aeron.so` is an AF_XDP transport for Aeron's C media driver. At 100k messages a second a round
+  trip took 19 µs at p50, against 24 for the best UDP: see [With Aeron](#with-aeron).
 
 ## Results
 
@@ -86,7 +86,32 @@ even when it is killed. It does not replace an XDP program that is already on th
 
 `build/libxdperon_aeron.so` is the same AF_XDP code as a transport for Aeron's C media driver. The driver loads it by
 name and needs no change; clients, channels and the protocol stay as they are, and a driver on UDP at the other end
-does not notice. It is tried with Aeron 1.54.4, between network namespaces only: its latency is not measured yet.
+does not notice. It is tried with Aeron 1.54.4, between network namespaces and between two EC2 hosts.
+
+Round trips in µs between two Aeron clients on two more such hosts as in [Results](#results), 29 December 2026: 100-byte
+messages, Amazon's `ena` driver 3.0.0 with zero-copy, no interrupt delay, one queue, driver threads that never sleep. The UDP
+column is the best of four setups: with and without `net.core.busy_read=50`, with the sender and receiver on one thread
+and on two. Medians of five 6 s runs, or two 3 s runs from 400k.
+
+| Messages a second | UDP p50 | p99 | p99.9 | AF_XDP p50 | p99 | p99.9 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 20k | 24 | 34 | 38 | **20** | 30 | 32 |
+| 100k | 24 | 33 | 37 | **19** | 29 | 33 |
+| 400k | 29 | 42 | 48 | **22** | 32 | 37 |
+| 800k | 48 | 106 | 139 | **24** | 36 | 42 |
+| 1.2M | thousands | | | **24** | 37 | 44 |
+| 2M | thousands | | | **27** | 43 | 50 |
+| 3.2M | not run | | | **34** | 54 | 62 |
+| 4M | not run | | | **42** | 69 | 83–441 |
+
+- **AF_XDP held 4M messages a second each way and fell behind at 5M**, with one thread for the network on each host
+  and no datagram lost up to 4M. The client itself, one thread, may be part of that limit.
+- **UDP held 800k in its best setups, and none held 1.2M.** Its socket buffer overflowed when it was as large as the
+  receiver window, 2 MB: small datagrams take several times their length. With 16 MB, which the UDP figures from 800k
+  are with, nearly nothing changed: a queue of 5 to 12 ms stood instead.
+- One stream one way, as fast as it goes: 6.0M messages a second, against 5.1M for the best UDP. Medians of three.
+
+`AERON="1.54.4 <commit>" ec2/session.sh up` builds Aeron on the hosts too, and `ec2/session.sh aeron` runs this.
 
 ```sh
 make aeron AERON=../aeron   # a source tree of the driver's own release: its structures are compiled in

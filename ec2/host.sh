@@ -6,12 +6,23 @@
 #   host.sh ping|pong <config> [xdperon-ping options]
 #   host.sh stop                      ends pong and prints its output
 #   host.sh describe                  what the results depend on
+#   host.sh aeron-setup <tag> <commit>             builds that release of Aeron, and the transport for it
+#   host.sh aeron-driver <config>                  a media driver of its own for each run
+#   host.sh aeron-pong <this address> <ping's address>
+#   host.sh aeron-subscribe <this address>
+#   host.sh aeron-ping <pong's address> <this address> <rate> <seconds> <bytes>
+#   host.sh aeron-publish <pong's address> <messages> <bytes>
+#   host.sh aeron-stop                             ends all of Aeron and prints the driver's output
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 PING=build/xdperon-ping
 CORE=4 # the driver puts a single queue's interrupts on one of the first cores
 LOG=/run/xdperon-pong.log
+AERON=/usr/local/src/aeron
+AERON_LOG=/run/xdperon-aeron.log
+AERON_CLIENT_CORE=8 # 5 to 7 are the driver's
+export AERON_DIR=/dev/shm/xdperon
 [[ ! -f /run/xdperon-interface ]] || INTERFACE="$(cat /run/xdperon-interface)"
 
 # The swap takes the network away for some seconds, so it runs on its own and falls back to the kernel's driver.
@@ -62,10 +73,10 @@ configure() {
     adaptive="$(awk '/^Adaptive RX:/ {print $3}' /run/xdperon-coalescing)"
     case "$1" in
         udp) ;;
-        udp-tuned | udp-poll | xdp | xdp-poll | xdp-copy)
+        udp-tuned | udp-poll | xdp | xdp-poll | xdp-copy | aeron-udp | aeron-dedicated | aeron-xdp)
             usecs_rx=0 usecs_tx=0 adaptive=off
             ;;
-        udp-read)
+        udp-read | aeron-read | aeron-dedicated-read)
             usecs_rx=0 usecs_tx=0 adaptive=off busy_read=50
             ;;
         *)
@@ -154,9 +165,121 @@ describe() {
     ethtool -S "${INTERFACE}" | grep -E 'allowance_exceeded|xsk' || true
 }
 
+aeron-setup() {
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get install -y -q --no-install-recommends g++ git python3-venv uuid-dev
+    python3 -m venv /opt/cmake # Aeron wants a later one than Ubuntu 24.04 has
+    /opt/cmake/bin/pip install -q 'cmake>=3.30,<4.1'
+    git clone -q --depth 1 --branch "$1" https://github.com/aeron-io/aeron.git "${AERON}"
+    [[ "$(git -C "${AERON}" rev-parse HEAD)" == "$2" ]] || {
+        echo "Aeron $1 is not at $2" >&2
+        exit 1
+    }
+    /opt/cmake/bin/cmake -S "${AERON}" -B "${AERON}/build" -DCMAKE_BUILD_TYPE=Release -DAERON_TESTS=OFF \
+        -DAERON_UNIT_TESTS=OFF -DAERON_SYSTEM_TESTS=OFF -DBUILD_AERON_ARCHIVE_API=OFF -DAERON_BUILD_DOCUMENTATION=OFF
+    /opt/cmake/bin/cmake --build "${AERON}/build" -j "$(nproc)" \
+        --target aeronmd AeronStat streaming_publisher rate_subscriber
+    make aeron build/aeron-ping AERON="${AERON}"
+}
+
+# Every configuration has a window for full rate and threads that never sleep, each on a core of its own.
+aeron-driver() {
+    local config="$1" mode=SHARED_NETWORK thread name core
+    configure "${config}"
+    local settings=()
+    case "${config}" in
+        aeron-dedicated*) mode=DEDICATED ;;
+        aeron-xdp)
+            settings=("AERON_DRIVER_DYNAMIC_LIBRARIES=${PWD}/build/libxdperon_aeron.so"
+                AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_MEDIA=xdperon_transport "XDPERON_INTERFACE=${INTERFACE}"
+                "XDPERON_COPY=${XDPERON_COPY:-off}" XDPERON_REPORT=1)
+            ;;
+    esac
+    rm -rf "${AERON_DIR}"
+    : >"${AERON_LOG}"
+    env "AERON_THREADING_MODE=${mode}" AERON_TERM_BUFFER_SPARSE_FILE=false \
+        AERON_RCV_INITIAL_WINDOW_LENGTH=2097152 AERON_SOCKET_SO_RCVBUF=16777216 AERON_SOCKET_SO_SNDBUF=2097152 \
+        AERON_SHAREDNETWORK_IDLE_STRATEGY=noop AERON_SENDER_IDLE_STRATEGY=noop AERON_RECEIVER_IDLE_STRATEGY=noop \
+        "${settings[@]}" setsid "${AERON}/build/binaries/aeronmd" >>"${AERON_LOG}" 2>&1 </dev/null &
+    for _ in $(seq 100); do
+        [[ ! -s "${AERON_DIR}/cnc.dat" ]] || break
+        sleep 0.1
+    done
+    sleep 0.5
+    pgrep -x aeronmd >/dev/null || {
+        cat "${AERON_LOG}" >&2
+        return 1
+    }
+    for thread in "/proc/$(pgrep -x aeronmd)"/task/*; do
+        name="$(<"${thread}/comm")"
+        case "${name}" in
+            *sender*) core=5 ;; # and the receiver, when they share a thread
+            *receiver*) core=6 ;;
+            *) core=7 ;;
+        esac
+        taskset -cp "${core}" "${thread##*/}" >/dev/null
+        echo "thread ${name}: core ${core}" >>"${AERON_LOG}"
+    done
+    configure "${config}" # again: ENA resets its settings when an XDP program is attached
+    settings >>"${AERON_LOG}"
+}
+
+aeron_client() { # aeron_client <program> <arguments>: in the background, until aeron-stop
+    setsid taskset -c "${AERON_CLIENT_CORE},$((AERON_CLIENT_CORE + 1))" stdbuf -oL "$@" >"${LOG}" 2>&1 </dev/null &
+    for _ in $(seq 100); do
+        ! grep -qsE '^pong: ready|channel status' "${LOG}" || return 0
+        sleep 0.1
+    done
+    cat "${LOG}" >&2
+    return 1
+}
+
+aeron-pong() { # aeron-pong <this address> <ping's address>
+    rm -f "${LOG}"
+    aeron_client build/aeron-ping pong "aeron:udp?endpoint=$1:20123" "aeron:udp?endpoint=$2:20124"
+}
+
+aeron-ping() {
+    taskset -c "${AERON_CLIENT_CORE},$((AERON_CLIENT_CORE + 1))" build/aeron-ping ping \
+        "aeron:udp?endpoint=$1:20123" "aeron:udp?endpoint=$2:20124" "$3" 2 "$4" "$5"
+    aeron_counters
+}
+
+aeron-subscribe() {
+    rm -f "${LOG}"
+    aeron_client "${AERON}/build/binaries/rate_subscriber" -c "aeron:udp?endpoint=$1:20125"
+}
+
+aeron-publish() {
+    timeout 60 taskset -c "${AERON_CLIENT_CORE},$((AERON_CLIENT_CORE + 1))" \
+        "${AERON}/build/binaries/streaming_publisher" -c "aeron:udp?endpoint=$1:20125" -m "$2" -L "$3" -l 0 |
+        grep '^Total'
+    aeron_counters
+}
+
+# The driver's counters that explain a slow run.
+aeron_counters() {
+    { timeout 1 "${AERON}/build/binaries/AeronStat" -d "${AERON_DIR}" || true; } |
+        grep -E ' - (Errors|NAK|Retransmit|Short sends|Bytes sent|Loss)' | sort -u | sed 's/^/counter:/' || true
+}
+
+aeron-stop() {
+    pkill -INT -x 'aeron-ping|rate_subscriber' || true
+    sleep 0.2
+    aeron_counters
+    pkill -INT -x aeronmd || true
+    while pgrep -x aeronmd >/dev/null; do
+        sleep 0.1
+    done
+    cat "${AERON_LOG}"
+}
+
 command="$1"
 shift
 case "${command}" in
+    aeron-setup | aeron-driver | aeron-pong | aeron-ping | aeron-subscribe | aeron-publish | aeron-stop)
+        "${command}" "$@"
+        ;;
     driver | setup | ping | pong | stop | describe) "${command}" "$@" ;;
     *) echo "unknown command ${command}" >&2 && exit 2 ;;
 esac
