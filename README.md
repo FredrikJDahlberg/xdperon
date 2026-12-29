@@ -149,6 +149,12 @@ sudo env AERON_DRIVER_DYNAMIC_LIBRARIES=$PWD/build/libxdperon_aeron.so \
 `sudo test/aeron.sh <aeron's binaries> build/libxdperon_aeron.so` runs Aeron's own samples between two drivers. It
 needs their CMake build, and about 1 GB in `/dev/shm`.
 
+`sudo test/cluster.sh <aeron's binaries> build/libxdperon_aeron.so <seqeron> <flat|routed> xdp` runs a three-member
+[seqeron](https://github.com/FredrikJDahlberg/seqeron) cluster, an Aeron Cluster, on simulated hosts in one subnet or
+three. It drops 1 % of the packets, kills the leader's driver and cuts the leader off, and a producer must still see
+every message once, in order. It needs Java 21, a seqeron checkout that has `sequencer.externalDriver`, with its uber jar
+built, and up to 5 GB in `/dev/shm`.
+
 ## On EC2
 
 `ec2/session.sh` does all of this section: `plan` checks the account and creates nothing, `up` launches two instances in a
@@ -190,7 +196,7 @@ first, to put them back.
 For `xdperon-ping`: IPv4 without options, one queue, one peer on the same subnet (or `--peer-mac` with the gateway's
 address), and payloads of 24 to 1,458 bytes. Received checksums are not verified.
 
-Not tested: network cards other than ENA.
+Not tested: network cards other than ENA, and more than two hosts on a real network.
 
 ## License
 
