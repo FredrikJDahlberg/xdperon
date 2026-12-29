@@ -1,0 +1,230 @@
+#!/bin/bash
+# Compares UDP and AF_XDP between two EC2 instances. Costs money from `up` until `down`.
+#
+#   ec2/session.sh plan     what `up` would create, checked against AWS; creates nothing
+#   ec2/session.sh up       a network and two instances, set up and built
+#   ec2/session.sh run      the comparison; can be repeated
+#   ec2/session.sh down     removes what `up` created, but for its placement group, which is free
+#
+#   TYPE=c6in.8xlarge  CORES=16  AZ=us-east-1a  MINUTES=45 (the instances terminate themselves after this)
+#   RATES="100000"  REPEATS=5  SECONDS_EACH=10  CONFIGS="udp udp-tuned udp-poll xdp xdp-poll"
+#   ALLOW_COPY=1       run even where the driver has no zero-copy
+set -euo pipefail
+
+export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1 AWS_PAGER=
+TYPE="${TYPE:-c6in.8xlarge}"
+CORES="${CORES:-16}"
+AZ="${AZ:-us-east-1a}"
+MINUTES="${MINUTES:-45}"
+RATES="${RATES:-100000}"
+REPEATS="${REPEATS:-5}"
+SECONDS_EACH="${SECONDS_EACH:-10}"
+CONFIGS="${CONFIGS:-udp udp-tuned udp-poll xdp xdp-poll}"
+
+NAME=xdperon
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+WORK="${ROOT}/build/ec2"
+STATE="${WORK}/state"
+AMI_PARAMETER=/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+
+die() {
+    echo "session.sh: $*" >&2
+    exit 1
+}
+
+tags() {
+    echo "ResourceType=$1,Tags=[{Key=project,Value=${NAME}},{Key=Name,Value=${NAME}}]"
+}
+
+# Each id is written down as soon as it exists, so `down` finds it even when `up` fails half way.
+remember() {
+    [[ -n "$2" && "$2" != None ]] || die "AWS returned no id for $1"
+    echo "$1=$2" >>"${STATE}"
+    eval "$1=\$2"
+}
+
+load_state() {
+    [[ -s "${STATE}" ]] || die "no session: ${STATE} is missing"
+    # shellcheck disable=SC1090
+    source "${STATE}"
+}
+
+on() { # on <public address> <command>
+    local host="$1"
+    shift
+    ssh -i "${WORK}/key" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 \
+        -o UserKnownHostsFile="${WORK}/known_hosts" -o LogLevel=ERROR \
+        -o ControlMaster=auto -o ControlPersist=120 -o ControlPath="/tmp/xdperon-%C" "ubuntu@${host}" "$@"
+}
+
+run_instances() { # run_instances <extra arguments>
+    aws ec2 run-instances --instance-type "${TYPE}" --count 2 \
+        --cpu-options "CoreCount=${CORES},ThreadsPerCore=1" \
+        --instance-initiated-shutdown-behavior terminate \
+        --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=10,VolumeType=gp3,DeleteOnTermination=true}' \
+        --tag-specifications "$(tags instance)" "$(tags volume)" "$@"
+}
+
+plan() {
+    aws sts get-caller-identity --query Account --output text >/dev/null || die "sign in first: aws login"
+    echo "running or stopped instances in the account, of any project:"
+    aws ec2 describe-instances --filters Name=instance-state-name,Values=pending,running,stopping,stopped \
+        --query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name]' --output text
+    echo "vCPU quota: $(aws service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A \
+        --query Quota.Value --output text), needed: $((CORES * 4))"
+    echo "${TYPE} offered in ${AZ}: $(aws ec2 describe-instance-type-offerings --location-type availability-zone \
+        --filters "Name=instance-type,Values=${TYPE}" "Name=location,Values=${AZ}" \
+        --query 'length(InstanceTypeOfferings)' --output text) (1 is yes)"
+    echo "image: $(aws ssm get-parameter --name "${AMI_PARAMETER}" --query Parameter.Value --output text)"
+    echo "would launch: 2 x ${TYPE} in ${AZ}, terminating themselves after ${MINUTES} minutes"
+}
+
+up() {
+    [[ ! -s "${STATE}" ]] || die "a session exists already: run down first (${STATE})"
+    mkdir -p "${WORK}"
+    rm -f "${WORK}/key" "${WORK}/known_hosts"
+    local ami my_ip
+    ami="$(aws ssm get-parameter --name "${AMI_PARAMETER}" --query Parameter.Value --output text)"
+    my_ip="$(curl -fsS https://checkip.amazonaws.com)"
+
+    (umask 077 && aws ec2 create-key-pair --key-name "${NAME}" --key-type ed25519 \
+        --tag-specifications "$(tags key-pair)" --query KeyMaterial --output text >"${WORK}/key")
+    remember KEY "${NAME}"
+    remember VPC "$(aws ec2 create-vpc --cidr-block 10.97.0.0/16 --tag-specifications "$(tags vpc)" \
+        --query Vpc.VpcId --output text)"
+    remember GATEWAY "$(aws ec2 create-internet-gateway --tag-specifications "$(tags internet-gateway)" \
+        --query InternetGateway.InternetGatewayId --output text)"
+    aws ec2 attach-internet-gateway --internet-gateway-id "${GATEWAY}" --vpc-id "${VPC}"
+    remember SUBNET "$(aws ec2 create-subnet --vpc-id "${VPC}" --cidr-block 10.97.0.0/24 \
+        --availability-zone "${AZ}" --tag-specifications "$(tags subnet)" --query Subnet.SubnetId --output text)"
+    local routes
+    routes="$(aws ec2 describe-route-tables --filters "Name=vpc-id,Values=${VPC}" \
+        --query 'RouteTables[0].RouteTableId' --output text)"
+    aws ec2 create-route --route-table-id "${routes}" --destination-cidr-block 0.0.0.0/0 \
+        --gateway-id "${GATEWAY}" >/dev/null
+    remember GROUP "$(aws ec2 create-security-group --group-name "${NAME}" --description "${NAME}" --vpc-id "${VPC}" \
+        --tag-specifications "$(tags security-group)" --query GroupId --output text)"
+    aws ec2 authorize-security-group-ingress --group-id "${GROUP}" --protocol tcp --port 22 \
+        --cidr "${my_ip}/32" >/dev/null
+    aws ec2 authorize-security-group-ingress --group-id "${GROUP}" --protocol=-1 --source-group "${GROUP}" >/dev/null
+    # Kept between sessions: it is free, and an account's policy may forbid deleting it.
+    aws ec2 describe-placement-groups --group-names "${NAME}" >/dev/null 2>&1 ||
+        aws ec2 create-placement-group --group-name "${NAME}" --strategy cluster \
+            --tag-specifications "$(tags placement-group)" >/dev/null
+
+    printf '#!/bin/bash\nshutdown -h +%s\n' "${MINUTES}" >"${WORK}/user-data"
+    local ids
+    ids="$(run_instances --image-id "${ami}" --key-name "${NAME}" --subnet-id "${SUBNET}" \
+        --security-group-ids "${GROUP}" --associate-public-ip-address \
+        --placement "GroupName=${NAME},AvailabilityZone=${AZ}" --user-data "file://${WORK}/user-data" \
+        --query 'Instances[].InstanceId' --output text)"
+    remember PING_ID "$(echo "${ids}" | awk '{print $1}')"
+    remember PONG_ID "$(echo "${ids}" | awk '{print $2}')"
+    # shellcheck disable=SC2153 # set by remember
+    aws ec2 wait instance-running --instance-ids "${PING_ID}" "${PONG_ID}"
+    remember PING_HOST "$(address "${PING_ID}" PublicIpAddress)"
+    remember PONG_HOST "$(address "${PONG_ID}" PublicIpAddress)"
+    remember PONG_IP "$(address "${PONG_ID}" PrivateIpAddress)"
+
+    set_up "${PING_HOST}" >"${WORK}/setup-ping.log" 2>&1 &
+    local first=$!
+    set_up "${PONG_HOST}" >"${WORK}/setup-pong.log" 2>&1 ||
+        die "set-up failed: ${WORK}/setup-pong.log"
+    wait "${first}" || die "set-up failed: ${WORK}/setup-ping.log"
+    echo "ready: ${PING_HOST} and ${PONG_HOST}"
+}
+
+address() { # address <instance> <PublicIpAddress|PrivateIpAddress>
+    aws ec2 describe-instances --instance-ids "$1" --query "Reservations[0].Instances[0].$2" --output text
+}
+
+set_up() { # set_up <public address>
+    local attempt
+    for attempt in $(seq 40); do
+        on "$1" true 2>/dev/null && break
+        [[ "${attempt}" -lt 40 ]] || die "$1 does not answer ssh"
+        sleep 3
+    done
+    COPYFILE_DISABLE=1 tar -C "${ROOT}" --exclude ./build --exclude ./.git -czf - . |
+        on "$1" 'mkdir -p xdperon && tar -C xdperon -xzf -'
+    on "$1" "sudo xdperon/ec2/host.sh setup"
+}
+
+# run_one <config> <rate> <file> [more options]: one measurement, appended to the file.
+run_one() {
+    local config="$1" rate="$2" file="$3" options="${4:-}"
+    on "${PONG_HOST}" "sudo xdperon/ec2/host.sh pong ${config} ${options}"
+    echo "== ${config} ${rate}" >>"${file}"
+    local status=0
+    on "${PING_HOST}" "sudo xdperon/ec2/host.sh ping ${config} --peer ${PONG_IP} --rate ${rate} \
+        --seconds ${SECONDS_EACH} ${options}" >>"${file}" 2>&1 || status=$?
+    on "${PONG_HOST}" "sudo xdperon/ec2/host.sh stop" >>"${file}.pong" 2>&1 || true
+    return "${status}"
+}
+
+run() {
+    load_state
+    local file
+    file="${WORK}/results-$(date -u +%Y%m%dT%H%M%SZ).txt"
+    {
+        echo "# ${TYPE} ${AZ}"
+        on "${PING_HOST}" "sudo xdperon/ec2/host.sh describe"
+    } >"${file}"
+
+    if [[ "${CONFIGS}" == *xdp* && -z "${ALLOW_COPY:-}" ]]; then
+        SECONDS_EACH=1 run_one xdp 1000 "${WORK}/zero-copy.txt" "--copy off" || {
+            tail -5 "${WORK}/zero-copy.txt" "${WORK}/zero-copy.txt.pong"
+            die "no zero-copy with this driver; ALLOW_COPY=1 runs in copy mode"
+        }
+        echo "zero-copy works"
+    fi
+    local repeat rate config
+    for repeat in $(seq "${REPEATS}"); do
+        for rate in ${RATES}; do
+            for config in ${CONFIGS}; do
+                run_one "${config}" "${rate}" "${file}" || die "${config} failed: see ${file}"
+                echo "${repeat}/${REPEATS} ${rate}/s ${config}: $(tail -20 "${file}" | grep '^latency' | tail -1)"
+            done
+        done
+    done
+    on "${PING_HOST}" "sudo xdperon/ec2/host.sh describe" >"${file}.after"
+    echo
+    "${ROOT}/ec2/summary.py" "${file}"
+    echo "results: ${file}"
+}
+
+down() {
+    load_state
+    local ids="${PING_ID:-} ${PONG_ID:-}"
+    if [[ -n "${ids// /}" ]]; then
+        # shellcheck disable=SC2086
+        aws ec2 terminate-instances --instance-ids ${ids} >/dev/null
+        # shellcheck disable=SC2086
+        aws ec2 wait instance-terminated --instance-ids ${ids}
+    fi
+    local left=
+    remove() { # remove <id> <aws ec2 arguments>
+        local id="$1"
+        shift
+        [[ -z "${id}" ]] || aws ec2 "$@" >/dev/null || left="${left} ${id}"
+    }
+    remove "${GROUP:-}" delete-security-group --group-id "${GROUP:-}"
+    remove "${SUBNET:-}" delete-subnet --subnet-id "${SUBNET:-}"
+    [[ -z "${GATEWAY:-}" ]] ||
+        aws ec2 detach-internet-gateway --internet-gateway-id "${GATEWAY}" --vpc-id "${VPC}" || true
+    remove "${GATEWAY:-}" delete-internet-gateway --internet-gateway-id "${GATEWAY:-}"
+    remove "${VPC:-}" delete-vpc --vpc-id "${VPC:-}"
+    remove "${KEY:-}" delete-key-pair --key-name "${KEY:-}"
+    [[ -z "${left}" ]] || echo "could not remove:${left}"
+    mv "${STATE}" "${STATE}.removed"
+    rm -f "${WORK}/key"
+    echo "removed; instances left with this project's tag:"
+    aws ec2 describe-instances --filters "Name=tag:project,Values=${NAME}" \
+        Name=instance-state-name,Values=pending,running,stopping,stopped \
+        --query 'Reservations[].Instances[].InstanceId' --output text
+}
+
+case "${1:-}" in
+    plan | up | run | down) "$1" ;;
+    *) sed -n '2,12s/^# \{0,1\}//p' "$0" && exit 2 ;;
+esac
