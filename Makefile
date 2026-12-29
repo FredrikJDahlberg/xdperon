@@ -20,9 +20,20 @@ $(BUILD)/xdperon.bpf.o: bpf/xdperon.bpf.c | $(BUILD)
 $(BUILD)/xdperon-ping: $(SOURCES) $(HEADERS) $(BUILD)/xdperon.bpf.o
 	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE -DXDP_OBJECT='"$(BUILD)/xdperon.bpf.o"' $(SOURCES) -o $@ -lxdp -lbpf
 
+# The transport for Aeron's C driver. AERON is an Aeron source tree, of the release that the driver is.
+AERON ?= ../aeron
+AERON_SOURCES := aeron/transport.c aeron/peers.c src/packet.c src/xsk.c
+AERON_INCLUDES := -isystem $(AERON)/aeron-client/src/main/c -isystem $(AERON)/aeron-driver/src/main/c
+
+aeron: $(BUILD)/libxdperon_aeron.so
+
+$(BUILD)/libxdperon_aeron.so: $(AERON_SOURCES) $(HEADERS) $(wildcard aeron/*.h) $(BUILD)/xdperon.bpf.o
+	$(CC) $(ALL_CFLAGS) -fPIC -shared -fvisibility=hidden -D_GNU_SOURCE -DXDP_OBJECT='"$(BUILD)/xdperon.bpf.o"' \
+		$(AERON_INCLUDES) $(AERON_SOURCES) -o $@ -lxdp -lbpf
+
 # The unit tests need no Linux headers.
 unit: | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -fsanitize=address,undefined test/unit.c src/histogram.c src/packet.c -o $(BUILD)/unit
+	$(CC) $(ALL_CFLAGS) -fsanitize=address,undefined test/unit.c aeron/peers.c src/histogram.c src/packet.c -o $(BUILD)/unit
 	$(BUILD)/unit
 
 check: unit
@@ -32,4 +43,4 @@ check: unit
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all unit check clean
+.PHONY: all aeron unit check clean

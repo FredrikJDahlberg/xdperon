@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Redirects UDP datagrams for registered ports to the AF_XDP socket of the queue they arrived on. Everything else,
+// Redirects UDP datagrams for registered addresses to the AF_XDP socket of the queue they arrived on. Everything else,
 // and anything arriving on a queue without a socket, goes on to the kernel.
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
@@ -21,16 +21,23 @@ struct
     __type(value, __u32);
 } sockets SEC(".maps");
 
-// Destination ports to redirect, in network byte order.
+// Destination addresses to redirect, in network byte order. User space has the same layout in xsk.c.
+struct endpoint
+{
+    __u32 ip;
+    __u16 port;
+    __u16 zero;
+};
+
 struct
 {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 64);
-    __type(key, __u16);
+    __uint(max_entries, 4096);
+    __type(key, struct endpoint);
     __type(value, __u8);
-} ports SEC(".maps");
+} endpoints SEC(".maps");
 
-// Datagrams for a registered port, by the queue they arrived on: shows where RSS puts a flow.
+// Datagrams for a registered address, by the queue they arrived on: shows where RSS puts a flow.
 struct
 {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -54,8 +61,8 @@ int xdperon(struct xdp_md* ctx)
         return XDP_PASS;
     }
 
-    const __u16 port = udp->dest;
-    if (!bpf_map_lookup_elem(&ports, &port))
+    const struct endpoint endpoint = { .ip = ip->daddr, .port = udp->dest };
+    if (!bpf_map_lookup_elem(&endpoints, &endpoint))
     {
         return XDP_PASS;
     }

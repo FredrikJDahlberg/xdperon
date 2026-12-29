@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// The AF_XDP socket: one UMEM, its first half for receiving and the rest for sending.
+// The AF_XDP socket: one UMEM, its first half for receiving and the rest for sending. Nothing here ends the process, so
+// that a program can be told about a failure and carry on.
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <errno.h>
@@ -51,10 +52,21 @@ __asm__(".section .rodata\n"
 extern const uint8_t xdp_object[] __attribute__((visibility("hidden")));
 extern const uint8_t xdp_object_end[] __attribute__((visibility("hidden")));
 
+// The key of the XDP program's map of addresses to redirect.
+struct endpoint
+{
+    uint32_t ip;
+    uint16_t port;
+    uint16_t zero;
+};
+
+static __thread char error_message[256];
+
 struct xsk_transport
 {
     struct transport base;
     struct bpf_object* program;
+    int endpoints;
     int link;
     struct xsk_umem* umem;
     struct xsk_socket* socket;
@@ -69,7 +81,23 @@ struct xsk_transport
     uint32_t free_count;
     struct packet_address local;
     uint32_t queue;
+    uint64_t wake_failures;
+    int wake_error; // the last one
 };
+
+__attribute__((format(printf, 1, 2))) static bool failed(const char* format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(error_message, sizeof(error_message), format, arguments);
+    va_end(arguments);
+    return false;
+}
+
+const char* xsk_error(void)
+{
+    return error_message;
+}
 
 static void reclaim_sent(struct xsk_transport* self)
 {
@@ -89,7 +117,8 @@ static void wake_transmit(struct xsk_transport* self)
         if (sendto(self->fd, NULL, 0, MSG_DONTWAIT, NULL, 0) < 0 && errno != EAGAIN && errno != EBUSY &&
             errno != ENOBUFS && errno != EINTR && errno != ENETDOWN)
         {
-            fail("cannot wake the AF_XDP transmit queue: %s", strerror(errno));
+            ++self->wake_failures;
+            self->wake_error = errno;
         }
     }
 }
@@ -127,7 +156,7 @@ static void xsk_poll(struct transport* base, transport_handler handler, void* co
         uint8_t* frame = xsk_umem__get_data(self->memory, xsk_umem__add_offset_to_addr(descriptor->addr));
         if (packet_parse(frame, descriptor->len, &from, &to, &payload, &length) && to.ip == self->local.ip)
         {
-            handler(context, &from, payload, length);
+            handler(context, &from, &to, payload, length);
         }
     }
     xsk_ring_cons__release(&self->rx, received);
@@ -137,7 +166,7 @@ static void xsk_poll(struct transport* base, transport_handler handler, void* co
     uint32_t fill_index;
     if (xsk_ring_prod__reserve(&self->fill, received, &fill_index) != received)
     {
-        fail("the fill ring is full");
+        abort();
     }
     for (uint32_t i = 0; i < received; ++i)
     {
@@ -146,7 +175,8 @@ static void xsk_poll(struct transport* base, transport_handler handler, void* co
     xsk_ring_prod__submit(&self->fill, received);
 }
 
-static bool xsk_send(struct transport* base, const struct packet_address* to, const uint8_t* payload, size_t length)
+bool xsk_queue(struct transport* base, uint16_t from_port, const struct packet_address* to, const uint8_t* payload,
+               size_t length)
 {
     struct xsk_transport* self = (struct xsk_transport*)base;
     uint32_t index;
@@ -156,15 +186,47 @@ static bool xsk_send(struct transport* base, const struct packet_address* to, co
         wake_transmit(self);
         return false;
     }
+    struct packet_address from = self->local;
+    from.port = from_port;
     const uint64_t address = self->free_frames[--self->free_count];
     uint8_t* frame = xsk_umem__get_data(self->memory, address);
     memcpy(frame + PACKET_HEADER_LENGTH, payload, length);
     struct xdp_desc* descriptor = xsk_ring_prod__tx_desc(&self->tx, index);
     *descriptor =
-        (struct xdp_desc){ .addr = address, .len = (uint32_t)packet_write_headers(frame, &self->local, to, length) };
+        (struct xdp_desc){ .addr = address, .len = (uint32_t)packet_write_headers(frame, &from, to, length) };
     xsk_ring_prod__submit(&self->tx, 1);
-    wake_transmit(self);
     return true;
+}
+
+void xsk_flush(struct transport* base)
+{
+    wake_transmit((struct xsk_transport*)base);
+}
+
+static bool xsk_send(struct transport* base, const struct packet_address* to, const uint8_t* payload, size_t length)
+{
+    if (!xsk_queue(base, ((struct xsk_transport*)base)->local.port, to, payload, length))
+    {
+        return false;
+    }
+    xsk_flush(base);
+    return true;
+}
+
+bool xsk_add_port(struct transport* base, uint16_t port)
+{
+    const struct xsk_transport* self = (struct xsk_transport*)base;
+    const struct endpoint endpoint = { .ip = self->local.ip, .port = port };
+    const uint8_t present = 1;
+    return bpf_map_update_elem(self->endpoints, &endpoint, &present, BPF_ANY) == 0 ||
+           failed("cannot register the port: %s", strerror(errno));
+}
+
+void xsk_remove_port(struct transport* base, uint16_t port)
+{
+    const struct xsk_transport* self = (struct xsk_transport*)base;
+    const struct endpoint endpoint = { .ip = self->local.ip, .port = port };
+    bpf_map_delete_elem(self->endpoints, &endpoint);
 }
 
 static void xsk_report(struct transport* base)
@@ -178,6 +240,11 @@ static void xsk_report(struct transport* base)
                (unsigned long long)statistics.rx_dropped, (unsigned long long)statistics.rx_ring_full,
                (unsigned long long)statistics.rx_fill_ring_empty_descs,
                (unsigned long long)statistics.tx_invalid_descs);
+    }
+    if (self->wake_failures)
+    {
+        printf("xsk: waking the transmit queue failed %llu times, last with: %s\n",
+               (unsigned long long)self->wake_failures, strerror(self->wake_error));
     }
 
     const int cpus = libbpf_num_possible_cpus();
@@ -207,11 +274,20 @@ static void xsk_report(struct transport* base)
 static void xsk_close(struct transport* base)
 {
     struct xsk_transport* self = (struct xsk_transport*)base;
-    close(self->link); // detaches the program
+    if (self->link >= 0)
+    {
+        close(self->link); // detaches the program
+    }
     xsk_socket__delete(self->socket);
-    xsk_umem__delete(self->umem);
+    if (self->umem)
+    {
+        xsk_umem__delete(self->umem);
+    }
     bpf_object__close(self->program);
-    munmap(self->memory, UMEM_SIZE);
+    if (self->memory)
+    {
+        munmap(self->memory, UMEM_SIZE);
+    }
     free(self);
 }
 
@@ -222,19 +298,18 @@ static int print_warning(enum libbpf_print_level level, const char* format, va_l
 
 // Attaches through a link, which the kernel removes with the process however it ends. An XDP program already on the
 // interface is left alone and makes this fail.
-static void attach_program(struct xsk_transport* self, const struct transport_options* options, int interface)
+static bool attach_program(struct xsk_transport* self, const struct transport_options* options, int interface)
 {
     libbpf_set_print(print_warning);
     self->program = bpf_object__open_mem(xdp_object, (size_t)(xdp_object_end - xdp_object), NULL);
     if (!self->program || bpf_object__load(self->program))
     {
-        fail("cannot load the XDP program: %s (run as root)", strerror(errno));
+        return failed("cannot load the XDP program: %s (run as root)", strerror(errno));
     }
-    const uint8_t present = 1;
-    if (bpf_map_update_elem(bpf_object__find_map_fd_by_name(self->program, "ports"), &options->local_port, &present,
-                            BPF_ANY))
+    self->endpoints = bpf_object__find_map_fd_by_name(self->program, "endpoints");
+    if (options->local_port && !xsk_add_port(&self->base, options->local_port))
     {
-        fail("cannot register the port: %s", strerror(errno));
+        return false;
     }
     LIBBPF_OPTS(bpf_link_create_opts, link_options,
                 .flags = options->generic_xdp ? XDP_FLAGS_SKB_MODE : XDP_FLAGS_DRV_MODE);
@@ -242,12 +317,13 @@ static void attach_program(struct xsk_transport* self, const struct transport_op
     self->link = bpf_link_create(program, interface, BPF_XDP, &link_options);
     if (self->link < 0)
     {
-        fail("cannot attach the XDP program to %s: %s%s", options->interface, strerror(errno),
-             options->generic_xdp ? "" : " (the kernel log may say why; --generic-xdp avoids the driver)");
+        return failed("cannot attach the XDP program to %s: %s%s", options->interface, strerror(errno),
+                      options->generic_xdp ? "" : " (the kernel log may say why; generic XDP avoids the driver)");
     }
+    return true;
 }
 
-static void enable_busy_poll(const struct xsk_transport* self, int microseconds)
+static bool enable_busy_poll(const struct xsk_transport* self, int microseconds)
 {
     const int prefer = 1;
     const int budget = BATCH;
@@ -255,8 +331,9 @@ static void enable_busy_poll(const struct xsk_transport* self, int microseconds)
         setsockopt(self->fd, SOL_SOCKET, SO_BUSY_POLL, &microseconds, sizeof(microseconds)) ||
         setsockopt(self->fd, SOL_SOCKET, SO_BUSY_POLL_BUDGET, &budget, sizeof(budget)))
     {
-        fail("cannot enable busy polling: %s", strerror(errno));
+        return failed("cannot enable busy polling: %s", strerror(errno));
     }
+    return true;
 }
 
 // Registers the UMEM, stocks the fill ring and binds the socket. Returns a negative errno, with nothing left open.
@@ -273,14 +350,15 @@ static int bind_queue(struct xsk_transport* self, const struct transport_options
     int error = xsk_umem__create(&self->umem, self->memory, UMEM_SIZE, &self->fill, &self->completion, &umem_config);
     if (error)
     {
-        fail("cannot register the UMEM: %s", strerror(-error));
+        self->umem = NULL;
+        return error;
     }
 
     // Stocked before the socket is bound, so the driver finds frames at once.
     uint32_t index;
     if (xsk_ring_prod__reserve(&self->fill, RX_FRAMES, &index) != RX_FRAMES)
     {
-        fail("cannot stock the fill ring");
+        abort();
     }
     for (uint32_t i = 0; i < RX_FRAMES; ++i)
     {
@@ -297,19 +375,15 @@ static int bind_queue(struct xsk_transport* self, const struct transport_options
                                &config);
     if (error)
     {
+        self->socket = NULL;
         xsk_umem__delete(self->umem);
+        self->umem = NULL;
     }
     return error;
 }
 
-struct transport* xsk_open(const struct transport_options* options)
+static bool open_socket(struct xsk_transport* self, const struct transport_options* options)
 {
-    struct xsk_transport* self = calloc(1, sizeof(*self));
-    if (!self)
-    {
-        fail("out of memory");
-    }
-    self->base = (struct transport){ xsk_poll, xsk_send, xsk_report, xsk_close };
     self->queue = options->queue;
     self->local.ip = options->local_ip;
     self->local.port = options->local_port;
@@ -318,20 +392,29 @@ struct transport* xsk_open(const struct transport_options* options)
     struct ifreq request = { 0 };
     strncpy(request.ifr_name, options->interface, IFNAMSIZ - 1);
     const int any = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (interface == 0 || any < 0 || ioctl(any, SIOCGIFHWADDR, &request))
+    const bool found = interface != 0 && any >= 0 && ioctl(any, SIOCGIFHWADDR, &request) == 0;
+    const int reason = errno;
+    if (any >= 0)
     {
-        fail("cannot read the address of %s: %s", options->interface, strerror(errno));
+        close(any);
     }
-    close(any);
+    if (!found)
+    {
+        return failed("cannot read the address of %s: %s", options->interface, strerror(reason));
+    }
     memcpy(self->local.mac, request.ifr_hwaddr.sa_data, PACKET_MAC_LENGTH);
 
     // Some drivers accept a zero-copy socket only once a program is attached.
-    attach_program(self, options, interface);
+    if (!attach_program(self, options, interface))
+    {
+        return false;
+    }
 
     self->memory = mmap(NULL, UMEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
     if (self->memory == MAP_FAILED)
     {
-        fail("cannot allocate the UMEM: %s", strerror(errno));
+        self->memory = NULL;
+        return failed("cannot allocate the UMEM: %s", strerror(errno));
     }
     for (uint32_t i = 0; i < TX_FRAMES; ++i)
     {
@@ -346,18 +429,22 @@ struct transport* xsk_open(const struct transport_options* options)
     }
     if (error)
     {
-        fail("cannot bind an AF_XDP socket to %s queue %u: %s", options->interface, options->queue, strerror(-error));
+        return failed("cannot bind an AF_XDP socket to %s queue %u: %s", options->interface, options->queue,
+                      strerror(-error));
     }
     self->fd = xsk_socket__fd(self->socket);
     if (options->busy_poll_us)
     {
-        enable_busy_poll(self, options->busy_poll_us);
+        if (!enable_busy_poll(self, options->busy_poll_us))
+        {
+            return false;
+        }
         self->busy_poll = true;
     }
     if (bpf_map_update_elem(bpf_object__find_map_fd_by_name(self->program, "sockets"), &self->queue, &self->fd,
                             BPF_ANY))
     {
-        fail("cannot register the socket: %s", strerror(errno));
+        return failed("cannot register the socket: %s", strerror(errno));
     }
 
     struct xdp_options bound = { 0 };
@@ -365,5 +452,23 @@ struct transport* xsk_open(const struct transport_options* options)
     getsockopt(self->fd, SOL_XDP, XDP_OPTIONS, &bound, &length);
     printf("xsk: %s queue %u, %s XDP, %s\n", options->interface, options->queue,
            options->generic_xdp ? "generic" : "native", bound.flags & XDP_OPTIONS_ZEROCOPY ? "zero-copy" : "copy mode");
+    return true;
+}
+
+struct transport* xsk_open(const struct transport_options* options)
+{
+    struct xsk_transport* self = calloc(1, sizeof(*self));
+    if (!self)
+    {
+        failed("out of memory");
+        return NULL;
+    }
+    self->base = (struct transport){ xsk_poll, xsk_send, xsk_report, xsk_close };
+    self->link = -1;
+    if (!open_socket(self, options))
+    {
+        xsk_close(&self->base);
+        return NULL;
+    }
     return &self->base;
 }

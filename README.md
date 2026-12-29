@@ -1,8 +1,11 @@
 # xdperon
 
-Meant to become an AF_XDP transport for the Aeron C media driver. So far it is `xdperon-ping`, which measures how much
-AF_XDP would save: the round-trip latency of UDP datagrams between two hosts, over an ordinary kernel socket or over
-AF_XDP, with the same code around both.
+AF_XDP for low-latency UDP on Linux, in two parts:
+
+- `xdperon-ping` measures how much AF_XDP saves: the round-trip latency of UDP datagrams between two hosts, over an
+  ordinary kernel socket or over AF_XDP, with the same code around both.
+- `libxdperon_aeron.so` is an AF_XDP transport for Aeron's C media driver, at an early stage: see [With
+  Aeron](#with-aeron).
 
 ## Results
 
@@ -79,6 +82,42 @@ The two sides are independent, so `udp` on one and `xdp` on the other works too.
 Datagrams for other ports, and all other traffic, pass through to the kernel. The XDP program goes away with the process,
 even when it is killed. It does not replace an XDP program that is already on the interface.
 
+## With Aeron
+
+`build/libxdperon_aeron.so` is the same AF_XDP code as a transport for Aeron's C media driver. The driver loads it by
+name and needs no change; clients, channels and the protocol stay as they are, and a driver on UDP at the other end
+does not notice. It is tried with Aeron 1.54.4, between network namespaces only: its latency is not measured yet.
+
+```sh
+make aeron AERON=../aeron   # a source tree of the driver's own release: its structures are compiled in
+
+sudo env AERON_DRIVER_DYNAMIC_LIBRARIES=$PWD/build/libxdperon_aeron.so \
+    AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_MEDIA=xdperon_transport \
+    AERON_THREADING_MODE=SHARED_NETWORK XDPERON_INTERFACE=ens5 aeronmd
+```
+
+| Variable | Meaning |
+| --- | --- |
+| `XDPERON_INTERFACE` | Required: the interface to use |
+| `XDPERON_QUEUE` | The interface's queue, 0 unless set |
+| `XDPERON_COPY` | `auto`, `on`, or `off` to insist on zero-copy |
+| `XDPERON_BUSY_POLL_US`, `XDPERON_GENERIC_XDP=1` | As the options of `xdperon-ping` |
+| `XDPERON_REPORT=1` | Prints on closing what AF_XDP and the kernel each carried |
+
+- **Every channel also has its UDP socket.** It reserves the port, and carries what AF_XDP does not: other interfaces,
+  loopback, multicast, IPv6, datagrams larger than the MTU, and channels that ask for media timestamps.
+- **Peers' MAC addresses are learned from what they send.** The first datagrams to a peer go through the kernel, which
+  resolves the address, and so do those to a peer not heard for two seconds. This also covers gateways and a peer that
+  moves to another host.
+- **The sender and receiver must share a thread**, as they share one AF_XDP socket. The threading mode `DEDICATED` is
+  refused.
+- One queue, as below: datagrams that arrive on another reach the socket, which is looked at only every few milliseconds.
+- `AERON_SOCKET_SO_RCVBUF` still limits the receiver window, though AF_XDP does not use that buffer. The socket options
+  for the type of service have no effect on what AF_XDP sends.
+
+`sudo test/aeron.sh <aeron's binaries> build/libxdperon_aeron.so` runs Aeron's own samples between two drivers. It
+needs their CMake build, and about 1 GB in `/dev/shm`.
+
 ## On EC2
 
 `ec2/session.sh` does all of this section: `plan` checks the account and creates nothing, `up` launches two instances in a
@@ -117,8 +156,8 @@ first, to put them back.
 
 ## Limits
 
-IPv4 without options, one queue, one peer on the same subnet (or `--peer-mac` with the gateway's address), and payloads
-of 24 to 1,458 bytes. Received checksums are not verified.
+For `xdperon-ping`: IPv4 without options, one queue, one peer on the same subnet (or `--peer-mac` with the gateway's
+address), and payloads of 24 to 1,458 bytes. Received checksums are not verified.
 
 Not tested: network cards other than ENA.
 

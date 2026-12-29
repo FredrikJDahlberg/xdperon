@@ -20,6 +20,7 @@ struct udp_transport
 {
     struct transport base;
     int fd;
+    struct packet_address local;
     struct mmsghdr messages[BATCH];
     struct iovec vectors[BATCH];
     struct sockaddr_in senders[BATCH];
@@ -42,7 +43,7 @@ static void udp_poll(struct transport* base, transport_handler handler, void* co
     {
         const struct packet_address from = { .ip = self->senders[i].sin_addr.s_addr,
                                              .port = self->senders[i].sin_port };
-        handler(context, &from, self->buffers[i], self->messages[i].msg_len);
+        handler(context, &from, &self->local, self->buffers[i], self->messages[i].msg_len);
     }
 }
 
@@ -80,6 +81,8 @@ struct transport* udp_open(const struct transport_options* options)
         fail("out of memory");
     }
     self->base = (struct transport){ udp_poll, udp_send, udp_report, udp_close };
+    self->local.ip = options->local_ip;
+    self->local.port = options->local_port;
     for (int i = 0; i < BATCH; ++i)
     {
         self->vectors[i] = (struct iovec){ self->buffers[i], sizeof(self->buffers[i]) };

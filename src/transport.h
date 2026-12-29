@@ -27,7 +27,8 @@ struct transport_options
     } copy;
 };
 
-typedef void (*transport_handler)(void* context, const struct packet_address* from, uint8_t* payload, size_t length);
+typedef void (*transport_handler)(void* context, const struct packet_address* from, const struct packet_address* to,
+                                  uint8_t* payload, size_t length);
 
 struct transport
 {
@@ -40,9 +41,22 @@ struct transport
     void (*close)(struct transport* self);
 };
 
-// Each exits the process with a message when it cannot open.
+// Exits the process with a message when it cannot open.
 struct transport* udp_open(const struct transport_options* options);
+
+// Returns NULL when it cannot open, and xsk_error() says why. Without a local port it receives nothing until one is
+// added.
 struct transport* xsk_open(const struct transport_options* options);
+const char* xsk_error(void);
+
+// One AF_XDP socket serves many ports of its local address. These two may be called from any thread.
+bool xsk_add_port(struct transport* self, uint16_t port);
+void xsk_remove_port(struct transport* self, uint16_t port);
+
+// Like send, but from a port of choice, and nothing need leave before xsk_flush.
+bool xsk_queue(struct transport* self, uint16_t from_port, const struct packet_address* to, const uint8_t* payload,
+               size_t length);
+void xsk_flush(struct transport* self);
 
 // Fills in the MAC address of an IPv4 neighbour on the interface, asking for it if need be.
 bool resolve_mac(const char* interface, struct packet_address* peer);

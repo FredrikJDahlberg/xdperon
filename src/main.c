@@ -87,8 +87,10 @@ static uint64_t now_ns(void)
     return (uint64_t)time.tv_sec * 1000000000ull + (uint64_t)time.tv_nsec;
 }
 
-static void on_ping(void* context, const struct packet_address* from, uint8_t* payload, size_t length)
+static void on_ping(void* context, const struct packet_address* from, const struct packet_address* to,
+                    uint8_t* payload, size_t length)
 {
+    (void)to;
     struct pong_state* state = context;
     struct message message;
     if (length < sizeof(message) || length > MAX_PAYLOAD)
@@ -110,8 +112,10 @@ static void on_ping(void* context, const struct packet_address* from, uint8_t* p
     }
 }
 
-static void on_pong(void* context, const struct packet_address* from, uint8_t* payload, size_t length)
+static void on_pong(void* context, const struct packet_address* from, const struct packet_address* to,
+                    uint8_t* payload, size_t length)
 {
+    (void)to;
     (void)from;
     struct ping_state* state = context;
     struct message message;
@@ -420,6 +424,10 @@ int main(int argc, char** argv)
     sigaction(SIGTERM, &action, NULL);
 
     struct transport* transport = arguments.xdp ? xsk_open(&arguments.transport) : udp_open(&arguments.transport);
+    if (!transport)
+    {
+        fail("%s", xsk_error());
+    }
     if (arguments.ping)
     {
         // Attaching a program can reset the link, so the peer is looked up after it.

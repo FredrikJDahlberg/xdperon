@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: Apache-2.0
+// AF_XDP as a media transport of Aeron's C driver, loaded by name: see "With Aeron" in README.md.
+//
+// Each channel keeps the UDP socket that Aeron would give it. The socket reserves the port, and carries what AF_XDP
+// cannot: datagrams to a peer that has not been heard from, multicast, and other interfaces. A peer's MAC address is
+// learned from what it sends, so there is no address resolution here: the first datagrams go through the kernel, which
+// does it, and the answers bring the address.
+//
+// The sender and the receiver share one AF_XDP socket, whose rings are for one thread. So the driver must run both on
+// the same one: its threading mode SHARED_NETWORK, SHARED or INVOKER. The conductor opens and closes channels on a
+// thread of its own and touches only the map of ports.
+#include <errno.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "aeron_driver_context.h"
+#include "media/aeron_udp_channel_transport.h"
+#include "media/aeron_udp_channel_transport_bindings.h"
+#include "media/aeron_udp_transport_poller.h"
+
+#include "../src/transport.h"
+#include "peers.h"
+
+enum
+{
+    IP_AND_UDP_LENGTH = 28,
+    MAX_FRAME_PAYLOAD = 3400 // what fits a 4,096-byte frame with the kernel's headroom, and Aeron's MTU lengths
+};
+
+// The sender's or the receiver's poller. Either may find the other's datagrams in the ring, so each one's callback is
+// kept from its last poll.
+struct owner
+{
+    aeron_udp_transport_poller_t* poller;
+    aeron_udp_transport_recv_func_t receive;
+    void* clientd;
+    int64_t bytes;
+    int datagrams;
+    int kernel_channels; // that receive through their socket too
+};
+
+// In a transport's bindings_clientd. A transport without one is left to Aeron's UDP transport.
+struct channel
+{
+    uint16_t port; // network byte order
+    bool also_kernel;
+    struct owner* owner;
+};
+
+static struct
+{
+    struct transport* xsk; // NULL while closed
+    int users;
+    uint32_t ip; // network byte order
+    size_t max_payload;
+    struct owner owners[2];
+    int64_t now_ms;
+    bool sockets_due;
+    struct peers peers;
+    aeron_udp_channel_transport_t* by_port[65536];
+    uint64_t sent;
+    uint64_t sent_by_kernel;
+    uint64_t received;
+    uint64_t received_by_kernel;
+    uint64_t dropped;
+} engine;
+
+static int64_t coarse_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
+    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static bool read_number(const char* name, long most, long* value)
+{
+    const char* text = getenv(name);
+    if (!text)
+    {
+        *value = 0;
+        return true;
+    }
+    char* end;
+    errno = 0;
+    *value = strtol(text, &end, 10);
+    if (errno || end == text || *end || *value < 0 || *value > most)
+    {
+        AERON_SET_ERR(EINVAL, "%s must be a number from 0 to %ld, not '%s'", name, most, text);
+        return false;
+    }
+    return true;
+}
+
+static int open_engine(void)
+{
+    const char* interface = getenv("XDPERON_INTERFACE");
+    if (!interface)
+    {
+        AERON_SET_ERR(EINVAL, "%s", "XDPERON_INTERFACE must name the interface to use");
+        return -1;
+    }
+
+    struct transport_options options = { .interface = interface };
+    long queue;
+    long busy_poll;
+    long generic;
+    if (!read_number("XDPERON_QUEUE", 255, &queue) || !read_number("XDPERON_BUSY_POLL_US", 1000000, &busy_poll) ||
+        !read_number("XDPERON_GENERIC_XDP", 1, &generic))
+    {
+        return -1;
+    }
+    options.queue = (uint32_t)queue;
+    options.busy_poll_us = (int)busy_poll;
+    options.generic_xdp = generic;
+
+    const char* copy = getenv("XDPERON_COPY");
+    if (copy && strcmp(copy, "auto") != 0 && strcmp(copy, "on") != 0 && strcmp(copy, "off") != 0)
+    {
+        AERON_SET_ERR(EINVAL, "XDPERON_COPY is auto, on or off, not '%s'", copy);
+        return -1;
+    }
+    options.copy = !copy || strcmp(copy, "auto") == 0 ? COPY_AUTO : strcmp(copy, "on") == 0 ? COPY_FORCE : COPY_ZERO;
+
+    struct ifreq address = { 0 };
+    strncpy(address.ifr_name, interface, IFNAMSIZ - 1);
+    address.ifr_addr.sa_family = AF_INET;
+    struct ifreq mtu = address;
+    const int any = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    const bool found = any >= 0 && ioctl(any, SIOCGIFADDR, &address) == 0 && ioctl(any, SIOCGIFMTU, &mtu) == 0;
+    const int reason = errno;
+    if (any >= 0)
+    {
+        close(any);
+    }
+    if (!found)
+    {
+        AERON_SET_ERR(reason, "cannot read the IPv4 address and MTU of %s", interface);
+        return -1;
+    }
+
+    memset(&engine, 0, sizeof(engine));
+    engine.ip = ((const struct sockaddr_in*)&address.ifr_addr)->sin_addr.s_addr;
+    engine.max_payload = (size_t)mtu.ifr_mtu - IP_AND_UDP_LENGTH;
+    if (engine.max_payload > MAX_FRAME_PAYLOAD)
+    {
+        engine.max_payload = MAX_FRAME_PAYLOAD;
+    }
+    engine.now_ms = coarse_ms();
+    options.local_ip = engine.ip;
+    engine.xsk = xsk_open(&options);
+    if (!engine.xsk)
+    {
+        AERON_SET_ERR(EIO, "%s", xsk_error());
+        return -1;
+    }
+    return 0;
+}
+
+static void close_engine(void)
+{
+    long report;
+    if (read_number("XDPERON_REPORT", 1, &report) && report)
+    {
+        printf("aeron: sent %llu datagrams by AF_XDP and %llu by the kernel, received %llu and %llu, dropped %llu\n",
+               (unsigned long long)engine.sent, (unsigned long long)engine.sent_by_kernel,
+               (unsigned long long)engine.received, (unsigned long long)engine.received_by_kernel,
+               (unsigned long long)engine.dropped);
+        engine.xsk->report(engine.xsk);
+        fflush(stdout);
+    }
+    engine.xsk->close(engine.xsk);
+    engine.xsk = NULL;
+}
+
+static struct owner* find_owner(const aeron_udp_transport_poller_t* poller)
+{
+    for (int i = 0; i < 2; ++i)
+    {
+        if (engine.owners[i].poller == poller)
+        {
+            return &engine.owners[i];
+        }
+    }
+    return NULL;
+}
+
+static int poller_init(aeron_udp_transport_poller_t* poller, aeron_driver_context_t* context,
+                       aeron_udp_channel_transport_affinity_t affinity)
+{
+    if (affinity == AERON_UDP_CHANNEL_TRANSPORT_AFFINITY_CONDUCTOR) // the name resolver's, on another thread
+    {
+        return aeron_udp_transport_poller_init(poller, context, affinity);
+    }
+    if (aeron_driver_context_get_threading_mode(context) == AERON_THREADING_MODE_DEDICATED)
+    {
+        AERON_SET_ERR(EINVAL, "%s", "AF_XDP needs the sender and receiver on one thread: "
+                                    "set AERON_THREADING_MODE to SHARED_NETWORK or SHARED");
+        return -1;
+    }
+    struct owner* owner = &engine.owners[affinity == AERON_UDP_CHANNEL_TRANSPORT_AFFINITY_RECEIVER];
+    if (engine.xsk && owner->poller)
+    {
+        AERON_SET_ERR(EBUSY, "%s", "another media driver in this process uses AF_XDP");
+        return -1;
+    }
+    if (aeron_udp_transport_poller_init(poller, context, affinity) < 0)
+    {
+        return -1;
+    }
+    if (!engine.xsk && open_engine() < 0)
+    {
+        aeron_udp_transport_poller_close(poller);
+        return -1;
+    }
+    ++engine.users;
+    owner->poller = poller;
+    return 0;
+}
+
+static int poller_close(aeron_udp_transport_poller_t* poller)
+{
+    struct owner* owner = find_owner(poller);
+    if (owner)
+    {
+        *owner = (struct owner){ 0 };
+        if (--engine.users == 0)
+        {
+            close_engine();
+        }
+    }
+    return aeron_udp_transport_poller_close(poller);
+}
+
+static int poller_add(aeron_udp_transport_poller_t* poller, aeron_udp_channel_transport_t* transport)
+{
+    if (aeron_udp_transport_poller_add(poller, transport) < 0)
+    {
+        return -1;
+    }
+    struct owner* owner = find_owner(poller);
+    struct channel* channel = transport->bindings_clientd;
+    if (owner && channel)
+    {
+        channel->owner = owner;
+        engine.by_port[channel->port] = transport;
+    }
+    if (owner && (!channel || channel->also_kernel))
+    {
+        ++owner->kernel_channels;
+    }
+    return 0;
+}
+
+static int poller_remove(aeron_udp_transport_poller_t* poller, aeron_udp_channel_transport_t* transport)
+{
+    struct owner* owner = find_owner(poller);
+    const struct channel* channel = transport->bindings_clientd;
+    if (owner && channel && engine.by_port[channel->port] == transport)
+    {
+        engine.by_port[channel->port] = NULL;
+    }
+    if (owner && (!channel || channel->also_kernel))
+    {
+        --owner->kernel_channels;
+    }
+    return aeron_udp_transport_poller_remove(poller, transport);
+}
+
+static void on_datagram(void* context, const struct packet_address* from, const struct packet_address* to,
+                        uint8_t* payload, size_t length)
+{
+    (void)context;
+    peers_heard(&engine.peers, from->ip, from->mac, engine.now_ms);
+    aeron_udp_channel_transport_t* transport = engine.by_port[to->port];
+    struct owner* owner = transport ? ((struct channel*)transport->bindings_clientd)->owner : NULL;
+    if (!owner || !owner->receive)
+    {
+        ++engine.dropped;
+        return;
+    }
+    struct sockaddr_storage source;
+    *(struct sockaddr_in*)&source =
+        (struct sockaddr_in){ .sin_family = AF_INET, .sin_addr.s_addr = from->ip, .sin_port = from->port };
+    owner->receive(transport->data_paths, transport, owner->clientd, transport->dispatch_clientd,
+                   transport->destination_clientd, payload, length, &source, NULL);
+    owner->bytes += (int64_t)length;
+    ++owner->datagrams;
+    ++engine.received;
+}
+
+// Called by Aeron's poller for each channel.
+static int receive_from_socket(aeron_udp_channel_transport_t* transport, struct mmsghdr* messages, size_t count,
+                               int64_t* bytes, aeron_udp_transport_recv_func_t receive, void* clientd)
+{
+    const struct channel* channel = transport->bindings_clientd;
+    if (channel && !channel->also_kernel && !engine.sockets_due)
+    {
+        return 0;
+    }
+    const int received = aeron_udp_channel_transport_recvmmsg(transport, messages, count, bytes, receive, clientd);
+    if (channel && received > 0)
+    {
+        engine.received_by_kernel += (uint64_t)received;
+    }
+    return received;
+}
+
+static int poller_poll(aeron_udp_transport_poller_t* poller, struct mmsghdr* messages, size_t count, int64_t* bytes,
+                       aeron_udp_transport_recv_func_t receive, aeron_udp_channel_transport_recvmmsg_func_t from_socket,
+                       void* clientd)
+{
+    struct owner* owner = find_owner(poller);
+    if (!owner)
+    {
+        return aeron_udp_transport_poller_poll(poller, messages, count, bytes, receive,
+                                               aeron_udp_channel_transport_recvmmsg, clientd);
+    }
+    owner->receive = receive;
+    owner->clientd = clientd;
+
+    // The sockets of channels on AF_XDP get only what arrives on another queue, or in fragments. A look at them at each
+    // tick of the coarse clock, every few milliseconds, is enough.
+    static __thread int64_t looked_ms[2];
+    int64_t* looked = &looked_ms[owner - engine.owners];
+    engine.now_ms = coarse_ms();
+    engine.sockets_due = *looked != engine.now_ms;
+    *looked = engine.now_ms;
+
+    engine.xsk->poll(engine.xsk, on_datagram, NULL);
+    const int datagrams = owner->datagrams;
+    *bytes += owner->bytes;
+    owner->datagrams = 0;
+    owner->bytes = 0;
+
+    if (!engine.sockets_due && owner->kernel_channels == 0)
+    {
+        return datagrams;
+    }
+    const int more = aeron_udp_transport_poller_poll(poller, messages, count, bytes, receive, from_socket, clientd);
+    return more < 0 ? more : datagrams + more;
+}
+
+static int channel_init(aeron_udp_channel_transport_t* transport, struct sockaddr_storage* bind_address,
+                        struct sockaddr_storage* multicast_interface, struct sockaddr_storage* connect_address,
+                        aeron_udp_channel_transport_params_t* params, aeron_driver_context_t* context,
+                        aeron_udp_channel_transport_affinity_t affinity)
+{
+    if (aeron_udp_channel_transport_init(transport, bind_address, multicast_interface, connect_address, params, context,
+                                         affinity) < 0)
+    {
+        return -1;
+    }
+
+    // The address the socket has now, with the port the kernel chose, and the interface's for a connected one.
+    struct sockaddr_in local = { 0 };
+    socklen_t length = sizeof(local);
+    if (affinity == AERON_UDP_CHANNEL_TRANSPORT_AFFINITY_CONDUCTOR || !engine.xsk ||
+        bind_address->ss_family != AF_INET || params->is_media_timestamping ||
+        getsockname(transport->recv_fd, (struct sockaddr*)&local, &length) < 0 ||
+        (local.sin_addr.s_addr != engine.ip && local.sin_addr.s_addr != INADDR_ANY) ||
+        transport->fd != transport->recv_fd ||
+        IN_MULTICAST(ntohl(((struct sockaddr_in*)bind_address)->sin_addr.s_addr)))
+    {
+        return 0;
+    }
+
+    struct channel* channel = calloc(1, sizeof(*channel));
+    if (!channel || !xsk_add_port(engine.xsk, local.sin_port))
+    {
+        AERON_SET_ERR(channel ? EIO : ENOMEM, "%s", channel ? xsk_error() : "out of memory");
+        free(channel);
+        aeron_udp_channel_transport_close(transport);
+        return -1;
+    }
+    channel->port = local.sin_port;
+    channel->also_kernel = local.sin_addr.s_addr == INADDR_ANY;
+    transport->bindings_clientd = channel;
+    return 0;
+}
+
+static int channel_close(aeron_udp_channel_transport_t* transport)
+{
+    struct channel* channel = transport->bindings_clientd;
+    if (channel && transport->fd != -1)
+    {
+        if (engine.xsk)
+        {
+            xsk_remove_port(engine.xsk, channel->port);
+        }
+        free(channel);
+        transport->bindings_clientd = NULL;
+    }
+    return aeron_udp_channel_transport_close(transport);
+}
+
+static int channel_send(aeron_udp_channel_data_paths_t* data_paths, aeron_udp_channel_transport_t* transport,
+                        struct sockaddr_storage* address, struct iovec* messages, size_t count, int64_t* bytes)
+{
+    const struct channel* channel = transport->bindings_clientd;
+    const struct sockaddr_in* to =
+        (const struct sockaddr_in*)(transport->connected_address ? transport->connected_address : address);
+    const uint8_t* mac = channel && to->sin_family == AF_INET
+                             ? peers_find(&engine.peers, to->sin_addr.s_addr, engine.now_ms)
+                             : NULL;
+    for (size_t i = 0; mac && i < count; ++i)
+    {
+        if (messages[i].iov_len > engine.max_payload) // the kernel's to split
+        {
+            mac = NULL;
+        }
+    }
+    if (!mac)
+    {
+        const int sent = aeron_udp_channel_transport_send(data_paths, transport, address, messages, count, bytes);
+        if (channel && sent > 0)
+        {
+            engine.sent_by_kernel += (uint64_t)sent;
+        }
+        return sent;
+    }
+
+    struct packet_address destination = { .ip = to->sin_addr.s_addr, .port = to->sin_port };
+    memcpy(destination.mac, mac, PACKET_MAC_LENGTH);
+    size_t sent = 0;
+    while (sent < count && xsk_queue(engine.xsk, channel->port, &destination, messages[sent].iov_base,
+                                     messages[sent].iov_len))
+    {
+        *bytes += (int64_t)messages[sent].iov_len;
+        ++sent;
+    }
+    if (sent)
+    {
+        xsk_flush(engine.xsk);
+        engine.sent += sent;
+    }
+    return (int)sent;
+}
+
+__attribute__((visibility("default"))) aeron_udp_channel_transport_bindings_t xdperon_transport = {
+    channel_init,
+    aeron_udp_channel_transport_reconnect,
+    channel_close,
+    receive_from_socket,
+    channel_send,
+    aeron_udp_channel_transport_get_so_rcvbuf,
+    aeron_udp_channel_transport_bind_addr_and_port,
+    poller_init,
+    poller_close,
+    poller_add,
+    poller_remove,
+    poller_poll,
+    { "xdperon", "media", NULL },
+};

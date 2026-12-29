@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../aeron/peers.h"
 #include "../src/histogram.h"
 #include "../src/packet.h"
 
@@ -81,8 +82,35 @@ static void large_values_are_within_a_thousandth(void)
     }
 }
 
+static void a_peer_is_known_until_it_falls_silent(void)
+{
+    static struct peers peers;
+    const uint8_t first[PACKET_MAC_LENGTH] = { 2, 0, 0, 0, 0, 1 };
+    const uint8_t second[PACKET_MAC_LENGTH] = { 2, 0, 0, 0, 0, 2 };
+    CHECK(!peers_find(&peers, 7, 0));
+    peers_heard(&peers, 7, first, 100);
+    CHECK(memcmp(peers_find(&peers, 7, 100 + PEER_LIFETIME_MS), first, PACKET_MAC_LENGTH) == 0);
+    CHECK(!peers_find(&peers, 7, 101 + PEER_LIFETIME_MS));
+    peers_heard(&peers, 7, second, 5000);
+    CHECK(memcmp(peers_find(&peers, 7, 5000), second, PACKET_MAC_LENGTH) == 0);
+}
+
+static void the_newest_peers_are_kept(void)
+{
+    static struct peers peers;
+    const uint8_t mac[PACKET_MAC_LENGTH] = { 2 };
+    for (uint32_t ip = 1; ip <= 4 * PEER_SETS * PEER_WAYS; ++ip)
+    {
+        peers_heard(&peers, ip, mac, ip);
+        CHECK(peers_find(&peers, ip, ip));
+        CHECK(ip < 2 || peers_find(&peers, ip - 1, ip));
+    }
+}
+
 int main(void)
 {
+    a_peer_is_known_until_it_falls_silent();
+    the_newest_peers_are_kept();
     headers_round_trip(24);
     headers_round_trip(101);
     ip_checksum_is_the_standard_one();
