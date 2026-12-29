@@ -7,52 +7,60 @@ AF_XDP for low-latency UDP on Linux, in two parts:
 - `libxdperon_aeron.so` is an AF_XDP transport for Aeron's C media driver. At 100k messages a second a round
   trip took 19 µs at p50, against 24 for the best UDP: see [With Aeron](#with-aeron).
 
-Both use eBPF: a small program, `bpf/xdperon.bpf.c`, is loaded onto the network interface at its XDP hook, where it sees
-each packet before the kernel's network stack does. It passes datagrams for xdperon's own addresses and ports to an
-AF_XDP socket and leaves all other traffic to the kernel. Everything else is ordinary C in user space.
+Both use [eBPF](#how-it-uses-ebpf) to take their datagrams off the network interface before the kernel's network stack
+sees them.
 
 ## Results
 
-Round trips in µs between two c6in.8xlarge in one placement group, 29 December 2026, 100-byte messages, one queue, kernel
-7.0.0-1021-aws. **Compare only within a table**: the two were different hosts and drivers. No message was lost but where
-the text says so.
+Measured on EC2 on 29 December 2026, between c6in.8xlarge in one placement group, with 100-byte messages, Amazon's `ena`
+driver 3.0.0 with zero-copy, and no interrupt delay. UDP is at its best settings, with busy polling where that helped.
+Latencies are p50 / p99 in µs. No message was lost at a rate shown. How it was measured, and everything else that was
+tried, is in [`doc/measurements.md`](doc/measurements.md).
 
-**With zero-copy**: Amazon's `ena` driver 3.0.0, no interrupt delay. Medians of five 10 s runs.
+**Aeron**, a round trip between two clients on two hosts:
 
-| Transport | p50 at 20k msg/s | p99 | p99.9 | p50 at 100k msg/s | p99 | p99.9 |
-| --- | --- | --- | --- | --- | --- | --- |
-| UDP | 40 | 47 | 53 | 39 | 56 | 67 |
-| UDP, `--busy-poll 50` | 31 | 42 | 48 | 30 | 45 | 56 |
-| UDP, `net.core.busy_read=50` | 29 | 36 | 42 | 29 | 44 | 55 |
-| **AF_XDP, zero-copy** | **26** | **35** | **43** | **26** | **38** | **47** |
-| AF_XDP, zero-copy, `--busy-poll 50` | 32 | 40 | 47 | 34 | 48 | 57 |
-| AF_XDP, copy mode | 37 | 46 | 54 | 35 | 50 | 60 |
+| Messages a second | UDP | AF_XDP |
+| --- | --- | --- |
+| 20k | 24 / 34 | **20 / 30** |
+| 100k | 24 / 33 | **19 / 29** |
+| 400k | 29 / 42 | **22 / 32** |
+| 800k | 48 / 106 | **24 / 36** |
+| Highest rate held | 800k | **4M** |
 
-Do not add `--busy-poll` to zero-copy with this driver. It asks to be woken after every pass, so the program's own loop
-already runs it, and the kernel's polling is extra work.
+**A three-member Aeron Cluster**, [seqeron](https://github.com/FredrikJDahlberg/seqeron), from when a message was due to
+be sent until the client on the leader's host had it back, replicated:
 
-**The highest rate held**, one thread on each host sending and receiving. Two or three runs of 3 to 5 s a step:
+| Messages a second | UDP | AF_XDP |
+| --- | --- | --- |
+| 100k | 30 / 44 | **27 / 38** |
+| 466k | 42 / 55 | **32 / 46** |
+| 909k | 56 / 72 | **37 / 52** |
+| 1.14M, the highest rate both held | 76 / 98 | **44 / 65** |
 
-| Transport | Held | p50 there, µs | Fell behind at |
+## How it uses eBPF
+
+The eBPF program is `bpf/xdperon.bpf.c`. It is built into the binaries, and loaded and attached to the interface's XDP
+hook with libbpf when they start. There it runs for each packet that arrives, before the kernel's network stack:
+
+1. A packet that is not a whole IPv4 UDP datagram without IP options goes on to the kernel.
+2. So does one whose destination address and port are not in the map `endpoints`.
+3. The rest are counted and redirected to the AF_XDP socket of the queue they arrived on, or go on to the kernel when
+   that queue has none. The payload is in memory that the process shares with the interface: with zero-copy the network
+   card writes it there itself.
+
+| Map | Type | Holds | Written by |
 | --- | --- | --- | --- |
-| UDP, `net.core.busy_read=50` | 300k msg/s | 40–45 | 400k |
-| UDP | 400k msg/s | 66 | 500k |
-| AF_XDP, zero-copy | 600k msg/s | 54 | 800k |
-| AF_XDP, copy mode | 600k msg/s | 70 | 800k in one run of two, with 396 messages lost |
+| `endpoints` | hash | The addresses and ports to redirect | The process, as ports are opened and closed |
+| `sockets` | XSKMAP | The AF_XDP socket of each queue | The process, once at the start |
+| `arrivals` | per-CPU array | Redirected datagrams by queue, for the report at the end | The eBPF program |
 
-Zero-copy does all its work on the program's core. Copy mode and UDP without polling leave part of it to the core that
-takes the interrupts, so they use more than one.
+eBPF is only on the receiving side: what AF_XDP sends goes from the process to the interface's queue through the
+AF_XDP socket. All else is ordinary C in user space.
 
-**With Ubuntu's driver**, which has no zero-copy, at 100k msg/s. Medians of five 10 s runs, or three for the last UDP row.
-
-| Transport | p50 | p99 | p99.9 |
-| --- | --- | --- | --- |
-| UDP, the host's default settings | 81 | 121 | 133 |
-| UDP, no interrupt delay | 36 | 57 | 73 |
-| UDP, no interrupt delay, `--busy-poll 50` | 25 | 42 | 58 |
-| UDP, no interrupt delay, `net.core.busy_read=50` | 24 | 36 | 55 |
-| AF_XDP in copy mode, no interrupt delay | 32 | 72 | 88 |
-| AF_XDP in copy mode, no interrupt delay, `--busy-poll 50` | 39 | 72 | 83 |
+The program goes away with the process, even when that is killed, because it is attached through a link that the process
+holds. One that is already on the interface is left alone, and makes the start fail. Loading it needs root, or the
+capabilities for it. `--generic-xdp` attaches it above the interface's driver, for a driver without XDP; that is slower
+on a real network card.
 
 ## Building and testing
 
@@ -78,13 +86,11 @@ sudo build/xdperon-ping ping --interface ens5 --transport xdp --peer 10.0.0.12 -
 - **`--rate N`** is open loop: each ping is timed from when it was due, so a stall counts against every ping due during
   it. Without it the next ping goes out when the reply is in.
 - **`--busy-poll USEC`** has the polling thread run the driver's receive processing instead of waiting for interrupts.
+  Leave it out with zero-copy on ENA, where it is slower: the program's own loop already runs that processing.
 - **`--copy off`** refuses to run without zero-copy. The first line printed says which mode was bound.
 - `build/xdperon-ping --help` lists the rest.
 
 The two sides are independent, so `udp` on one and `xdp` on the other works too.
-
-Datagrams for other ports, and all other traffic, pass through to the kernel. The XDP program goes away with the process,
-even when it is killed. It does not replace an XDP program that is already on the interface.
 
 ## With Aeron
 
@@ -92,30 +98,7 @@ even when it is killed. It does not replace an XDP program that is already on th
 name and needs no change; clients, channels and the protocol stay as they are, and a driver on UDP at the other end
 does not notice. It is tried with Aeron 1.54.4, between network namespaces and between two EC2 hosts.
 
-Round trips in µs between two Aeron clients on two more such hosts as in [Results](#results), 29 December 2026: 100-byte
-messages, Amazon's `ena` driver 3.0.0 with zero-copy, no interrupt delay, one queue, driver threads that never sleep. The UDP
-column is the best of four setups: with and without `net.core.busy_read=50`, with the sender and receiver on one thread
-and on two. Medians of five 6 s runs, or two 3 s runs from 400k.
-
-| Messages a second | UDP p50 | p99 | p99.9 | AF_XDP p50 | p99 | p99.9 |
-| --- | --- | --- | --- | --- | --- | --- |
-| 20k | 24 | 34 | 38 | **20** | 30 | 32 |
-| 100k | 24 | 33 | 37 | **19** | 29 | 33 |
-| 400k | 29 | 42 | 48 | **22** | 32 | 37 |
-| 800k | 48 | 106 | 139 | **24** | 36 | 42 |
-| 1.2M | thousands | | | **24** | 37 | 44 |
-| 2M | thousands | | | **27** | 43 | 50 |
-| 3.2M | not run | | | **34** | 54 | 62 |
-| 4M | not run | | | **42** | 69 | 83–441 |
-
-- **AF_XDP held 4M messages a second each way and fell behind at 5M**, with one thread for the network on each host
-  and no datagram lost up to 4M. The client itself, one thread, may be part of that limit.
-- **UDP held 800k in its best setups, and none held 1.2M.** Its socket buffer overflowed when it was as large as the
-  receiver window, 2 MB: small datagrams take several times their length. With 16 MB, which the UDP figures from 800k
-  are with, nearly nothing changed: a queue of 5 to 12 ms stood instead.
-- One stream one way, as fast as it goes: 6.0M messages a second, against 5.1M for the best UDP. Medians of three.
-
-`AERON="1.54.4 <commit>" ec2/session.sh up` builds Aeron on the hosts too, and `ec2/session.sh aeron` runs this.
+`AERON="1.54.4 <commit>" ec2/session.sh up` builds Aeron on EC2 hosts, and `ec2/session.sh aeron` measures it there.
 
 ```sh
 make aeron AERON=../aeron   # a source tree of the driver's own release: its structures are compiled in
@@ -152,13 +135,13 @@ needs their CMake build, and about 1 GB in `/dev/shm`.
 `sudo test/cluster.sh <aeron's binaries> build/libxdperon_aeron.so <seqeron> <flat|routed> xdp` runs a three-member
 [seqeron](https://github.com/FredrikJDahlberg/seqeron) cluster, an Aeron Cluster, on simulated hosts in one subnet or
 three. It drops 1 % of the packets, kills the leader's driver and cuts the leader off, and a producer must still see
-every message once, in order. It needs Java 21, a seqeron checkout that has `sequencer.externalDriver`, with its uber jar
-built, and up to 5 GB in `/dev/shm`.
+every message once, in order. It needs Java 21, a seqeron checkout that has `sequencer.externalDriver`, with its uber
+jar built, and up to 5 GB in `/dev/shm`.
 
 ## On EC2
 
-`ec2/session.sh` does all of this section: `plan` checks the account and creates nothing, `up` launches two instances in a
-network of their own, `run` makes the comparison and prints a summary, and `down` removes everything. The instances
+`ec2/session.sh` does all of this section: `plan` checks the account and creates nothing, `up` launches two instances in
+a network of their own, `run` makes the comparison and prints a summary, and `down` removes everything. The instances
 terminate themselves after 45 minutes; the free network and key around them stay until `down`. Its header lists the
 settings. By hand:
 
@@ -176,20 +159,8 @@ interface for the test avoids that; give it a subnet of its own, or Linux may se
 4. **UDP buffers.** `sudo sysctl net.core.rmem_max=2097152`, or the program says that its buffer was capped.
 5. **Cores.** Run each side under `taskset`, away from the cores that take the interface's interrupts.
 
-Attaching an XDP program makes ENA forget its interrupt settings, so set them again once both sides have started.
-
-Then, at 20k, 100k and 400k messages a second, five interleaved runs of each on one launch:
-
-| Run | Transport | Interrupt moderation | What it shows |
-| --- | --- | --- | --- |
-| A | udp | as it comes | The baseline |
-| B | udp | `ethtool -C ens6 adaptive-rx off rx-usecs 0 tx-usecs 0` | What tuning alone gives |
-| C | udp, `--busy-poll 50` | as B | |
-| D | xdp | as B | |
-| E | xdp, `--busy-poll 50` | as B | What AF_XDP adds |
-
-Compare the best of D and E with the best of B and C, not with A. Read the original settings with `ethtool -c ens6`
-first, to put them back.
+Attaching an XDP program makes ENA forget its interrupt settings, so set them again once both sides have started. The
+runs to make are in [`doc/measurements.md`](doc/measurements.md#the-comparison).
 
 ## Limits
 

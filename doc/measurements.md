@@ -1,0 +1,110 @@
+# Measurements
+
+All that was measured, for the results in the [readme](../README.md#results).
+
+## `xdperon-ping`
+
+Round trips in µs between two c6in.8xlarge in one placement group, 29 December 2026, 100-byte messages, one queue,
+kernel 7.0.0-1021-aws. **Compare only within a table**: the two were different hosts and drivers. No message was lost
+but where the text says so.
+
+**With zero-copy**: Amazon's `ena` driver 3.0.0, no interrupt delay. Medians of five 10 s runs.
+
+| Transport | p50 at 20k msg/s | p99 | p99.9 | p50 at 100k msg/s | p99 | p99.9 |
+| --- | --- | --- | --- | --- | --- | --- |
+| UDP | 40 | 47 | 53 | 39 | 56 | 67 |
+| UDP, `--busy-poll 50` | 31 | 42 | 48 | 30 | 45 | 56 |
+| UDP, `net.core.busy_read=50` | 29 | 36 | 42 | 29 | 44 | 55 |
+| **AF_XDP, zero-copy** | **26** | **35** | **43** | **26** | **38** | **47** |
+| AF_XDP, zero-copy, `--busy-poll 50` | 32 | 40 | 47 | 34 | 48 | 57 |
+| AF_XDP, copy mode | 37 | 46 | 54 | 35 | 50 | 60 |
+
+Do not add `--busy-poll` to zero-copy with this driver. It asks to be woken after every pass, so the program's own loop
+already runs it, and the kernel's polling is extra work.
+
+**The highest rate held**, one thread on each host sending and receiving. Two or three runs of 3 to 5 s a step:
+
+| Transport | Held | p50 there, µs | Fell behind at |
+| --- | --- | --- | --- |
+| UDP, `net.core.busy_read=50` | 300k msg/s | 40–45 | 400k |
+| UDP | 400k msg/s | 66 | 500k |
+| AF_XDP, zero-copy | 600k msg/s | 54 | 800k |
+| AF_XDP, copy mode | 600k msg/s | 70 | 800k in one run of two, with 396 messages lost |
+
+Zero-copy does all its work on the program's core. Copy mode and UDP without polling leave part of it to the core that
+takes the interrupts, so they use more than one.
+
+**With Ubuntu's driver**, which has no zero-copy, at 100k msg/s. Medians of five 10 s runs, or three for the last UDP
+row.
+
+| Transport | p50 | p99 | p99.9 |
+| --- | --- | --- | --- |
+| UDP, the host's default settings | 81 | 121 | 133 |
+| UDP, no interrupt delay | 36 | 57 | 73 |
+| UDP, no interrupt delay, `--busy-poll 50` | 25 | 42 | 58 |
+| UDP, no interrupt delay, `net.core.busy_read=50` | 24 | 36 | 55 |
+| AF_XDP in copy mode, no interrupt delay | 32 | 72 | 88 |
+| AF_XDP in copy mode, no interrupt delay, `--busy-poll 50` | 39 | 72 | 83 |
+
+## Aeron
+
+Round trips in µs between two Aeron clients on two more such hosts, 29 December 2026: 100-byte messages, Amazon's `ena`
+driver 3.0.0 with zero-copy, no interrupt delay, one queue, driver threads that never sleep. The UDP column is the best
+of four setups: with and without `net.core.busy_read=50`, with the sender and receiver on one thread and on two. Medians
+of five 6 s runs, or two 3 s runs from 400k.
+
+| Messages a second | UDP p50 | p99 | p99.9 | AF_XDP p50 | p99 | p99.9 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 20k | 24 | 34 | 38 | **20** | 30 | 32 |
+| 100k | 24 | 33 | 37 | **19** | 29 | 33 |
+| 400k | 29 | 42 | 48 | **22** | 32 | 37 |
+| 800k | 48 | 106 | 139 | **24** | 36 | 42 |
+| 1.2M | thousands | | | **24** | 37 | 44 |
+| 2M | thousands | | | **27** | 43 | 50 |
+| 3.2M | not run | | | **34** | 54 | 62 |
+| 4M | not run | | | **42** | 69 | 83–441 |
+
+- **AF_XDP held 4M messages a second each way and fell behind at 5M**, with one thread for the network on each host
+  and no datagram lost up to 4M. The client itself, one thread, may be part of that limit.
+- **UDP held 800k in its best setups, and none held 1.2M.** Its socket buffer overflowed when it was as large as the
+  receiver window, 2 MB: small datagrams take several times their length. With 16 MB, which the UDP figures from 800k
+  are with, nearly nothing changed: a queue of 5 to 12 ms stood instead.
+- One stream one way, as fast as it goes: 6.0M messages a second, against 5.1M for the best UDP. Medians of three.
+
+## A cluster
+
+A three-member [seqeron](https://github.com/FredrikJDahlberg/seqeron) cluster on Aeron's C driver, a c6in.8xlarge for
+each member in one placement group, 29 December 2026: 100-byte messages from a client on the leader's host, Amazon's
+`ena` driver 3.0.0, no interrupt delay. Over UDP the driver had three threads and 16 queues, with
+`net.core.busy_read=50`; over AF_XDP two threads and one queue, with zero-copy. Latency runs from when a message was due
+to be sent until the client had it back, committed by the cluster. p50 / p99 in µs:
+
+| Messages a second | UDP | AF_XDP | |
+| --- | --- | --- | --- |
+| 100k | 30 / 44 | 27 / 38 | Medians of three 15 s runs |
+| 400k | 37 / 50 | 30 / 43 | The same |
+| 466k | 42 / 55 | 32 / 46 | From here in a second session, medians of five 10 s runs |
+| 728k | 47 / 61 | 34 / 48 | |
+| 909k | 56 / 72 | 37 / 52 | |
+| 1.14M | 76 / 98 | 44 / 65 | |
+| 1.42M | fell behind | fell behind | |
+
+In the second session the AF_XDP runs came after the others, on the same hosts. seqeron's own document of this,
+`doc/records/plans/network-settings.md`, also has its Java driver.
+
+## The comparison
+
+To repeat the first part, on hosts set up as the readme says under [On EC2](../README.md#on-ec2):
+
+At 20k, 100k and 400k messages a second, five interleaved runs of each on one launch:
+
+| Run | Transport | Interrupt moderation | What it shows |
+| --- | --- | --- | --- |
+| A | udp | as it comes | The baseline |
+| B | udp | `ethtool -C ens6 adaptive-rx off rx-usecs 0 tx-usecs 0` | What tuning alone gives |
+| C | udp, `--busy-poll 50` | as B | |
+| D | xdp | as B | |
+| E | xdp, `--busy-poll 50` | as B | What AF_XDP adds |
+
+Compare the best of D and E with the best of B and C, not with A. Read the original settings with `ethtool -c ens6`
+first, to put them back.
