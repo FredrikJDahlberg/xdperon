@@ -6,8 +6,37 @@ AF_XDP, with the same code around both.
 
 ## Results
 
-Round trips in µs between two c6in.8xlarge in one placement group, 29 December 2026, at 100k messages of 100 bytes a
-second. Medians of five 10 s runs, or three for the last UDP row. Ubuntu's `ena` driver, kernel 7.0.0-1021-aws.
+Round trips in µs between two c6in.8xlarge in one placement group, 29 December 2026, 100-byte messages, one queue, kernel
+7.0.0-1021-aws. **Compare only within a table**: the two were different hosts and drivers. No message was lost but where
+the text says so.
+
+**With zero-copy**: Amazon's `ena` driver 3.0.0, no interrupt delay. Medians of five 10 s runs.
+
+| Transport | p50 at 20k msg/s | p99 | p99.9 | p50 at 100k msg/s | p99 | p99.9 |
+| --- | --- | --- | --- | --- | --- | --- |
+| UDP | 40 | 47 | 53 | 39 | 56 | 67 |
+| UDP, `--busy-poll 50` | 31 | 42 | 48 | 30 | 45 | 56 |
+| UDP, `net.core.busy_read=50` | 29 | 36 | 42 | 29 | 44 | 55 |
+| **AF_XDP, zero-copy** | **26** | **35** | **43** | **26** | **38** | **47** |
+| AF_XDP, zero-copy, `--busy-poll 50` | 32 | 40 | 47 | 34 | 48 | 57 |
+| AF_XDP, copy mode | 37 | 46 | 54 | 35 | 50 | 60 |
+
+Do not add `--busy-poll` to zero-copy with this driver. It asks to be woken after every pass, so the program's own loop
+already runs it, and the kernel's polling is extra work.
+
+**The highest rate held**, one thread on each host sending and receiving. Two or three runs of 3 to 5 s a step:
+
+| Transport | Held | p50 there, µs | Fell behind at |
+| --- | --- | --- | --- |
+| UDP, `net.core.busy_read=50` | 300k msg/s | 40–45 | 400k |
+| UDP | 400k msg/s | 66 | 500k |
+| AF_XDP, zero-copy | 600k msg/s | 54 | 800k |
+| AF_XDP, copy mode | 600k msg/s | 70 | 800k in one run of two, with 396 messages lost |
+
+Zero-copy does all its work on the program's core. Copy mode and UDP without polling leave part of it to the core that
+takes the interrupts, so they use more than one.
+
+**With Ubuntu's driver**, which has no zero-copy, at 100k msg/s. Medians of five 10 s runs, or three for the last UDP row.
 
 | Transport | p50 | p99 | p99.9 |
 | --- | --- | --- | --- |
@@ -17,8 +46,6 @@ second. Medians of five 10 s runs, or three for the last UDP row. Ubuntu's `ena`
 | UDP, no interrupt delay, `net.core.busy_read=50` | 24 | 36 | 55 |
 | AF_XDP in copy mode, no interrupt delay | 32 | 72 | 88 |
 | AF_XDP in copy mode, no interrupt delay, `--busy-poll 50` | 39 | 72 | 83 |
-
-So far host settings gain more than AF_XDP does. Its best case, zero-copy, is not measured: this driver refuses it.
 
 ## Building and testing
 
@@ -68,7 +95,8 @@ interface for the test avoids that; give it a subnet of its own, or Linux may se
    `sudo ethtool -L ens6 combined 1`, or steer the port with `ethtool -N`, which ENA supports from Nitro v5 on. When
    datagrams arrive on another queue, the counters printed at the end name it.
 3. **Zero-copy.** Amazon's own ENA driver has it, re-enabled in 2.13.0. The one in Ubuntu's 7.0.0-1021-aws
-   kernel does not. `ethtool -i ens6` shows the version, and `--copy off` tells for certain.
+   kernel does not. `ethtool -i ens6` shows the version, and `--copy off` tells for certain. `up` builds and loads
+   Amazon's when `ENA_DRIVER` names a release and its commit. Loading it brings the MTU back to 9,001.
 4. **UDP buffers.** `sudo sysctl net.core.rmem_max=2097152`, or the program says that its buffer was capped.
 5. **Cores.** Run each side under `taskset`, away from the cores that take the interface's interrupts.
 
@@ -84,14 +112,15 @@ Then, at 20k, 100k and 400k messages a second, five interleaved runs of each on 
 | D | xdp | as B | |
 | E | xdp, `--busy-poll 50` | as B | What AF_XDP adds |
 
-Compare E with the best of B and C, not with A. Read the original settings with `ethtool -c ens6` first, to put them back.
+Compare the best of D and E with the best of B and C, not with A. Read the original settings with `ethtool -c ens6`
+first, to put them back.
 
 ## Limits
 
 IPv4 without options, one queue, one peer on the same subnet (or `--peer-mac` with the gateway's address), and payloads
 of 24 to 1,458 bytes. Received checksums are not verified.
 
-Not tested: zero-copy, and network cards other than ENA.
+Not tested: network cards other than ENA.
 
 ## License
 

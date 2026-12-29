@@ -8,6 +8,8 @@
 #
 #   TYPE=c6in.8xlarge  CORES=16  AZ=us-east-1a  MINUTES=45 (the instances terminate themselves after this)
 #   RATES="100000"  REPEATS=5  SECONDS_EACH=10  CONFIGS="udp udp-tuned udp-poll xdp xdp-poll"
+#   ENA_DRIVER="ena_linux_3.0.0 443c002ee8f2e195457414026880806d6a91a788"   a release and commit of Amazon's driver to
+#                      build and load at `up`, for zero-copy (default: the kernel's own)
 #   ALLOW_COPY=1       run even where the driver has no zero-copy
 set -euo pipefail
 
@@ -147,6 +149,20 @@ set_up() { # set_up <public address>
     done
     COPYFILE_DISABLE=1 tar -C "${ROOT}" --exclude ./build --exclude ./.git -czf - . |
         on "$1" 'mkdir -p xdperon && tar -C xdperon -xzf -'
+    if [[ -n "${ENA_DRIVER:-}" ]]; then
+        on "$1" "sudo xdperon/ec2/host.sh driver ${ENA_DRIVER}"
+        on "$1" -O exit 2>/dev/null || true # the swap breaks the shared connection
+        sleep 8
+        for attempt in $(seq 20); do
+            on "$1" 'test ! -d /run/systemd/transient/ena-swap.service && ! systemctl -q is-active ena-swap' \
+                2>/dev/null && break
+            [[ "${attempt}" -lt 20 ]] || die "$1 does not answer after the driver swap"
+            sleep 3
+        done
+        local release="${ENA_DRIVER%% *}"
+        [[ "$(on "$1" 'cat /sys/module/ena/version')" == "${release#ena_linux_}"* ]] ||
+            die "$1 still runs the kernel's ENA driver"
+    fi
     on "$1" "sudo xdperon/ec2/host.sh setup"
 }
 
@@ -226,5 +242,5 @@ down() {
 
 case "${1:-}" in
     plan | up | run | down) "$1" ;;
-    *) sed -n '2,12s/^# \{0,1\}//p' "$0" && exit 2 ;;
+    *) sed -n '2,14s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac
