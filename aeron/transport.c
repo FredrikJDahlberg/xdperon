@@ -512,6 +512,11 @@ static int channel_send(aeron_udp_channel_data_paths_t* data_paths, aeron_udp_ch
         return sent;
     }
 
+    // All or none: after a part, Aeron would send the whole again.
+    if (!xsk_has_room(engine.xsk, (uint32_t)count))
+    {
+        return 0;
+    }
     struct packet_address destination = { .ip = to->sin_addr.s_addr, .port = to->sin_port };
     memcpy(destination.mac, mac, PACKET_MAC_LENGTH);
     size_t sent = 0;

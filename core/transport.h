@@ -62,12 +62,15 @@ bool xsk_queue(struct transport* self, uint16_t from_port, const struct packet_a
                size_t length);
 void xsk_flush(struct transport* self);
 
+// Whether that many datagrams can be queued now, for a caller that must queue all of them or none.
+bool xsk_has_room(struct transport* self, uint32_t count);
+
 // Totals since the socket was opened. The first two cost nothing to read, the strays a system call, and what the kernel
 // dropped one for each queue.
 struct xsk_counts
 {
     uint64_t damaged; // received with a wrong checksum
-    uint64_t full;    // times that a datagram found no send buffer
+    uint64_t full;    // times that there were too few send buffers
     uint64_t dropped; // by the kernel, on their way to the socket
     uint64_t strays;  // left to the kernel, as they came on a queue without a socket
 };

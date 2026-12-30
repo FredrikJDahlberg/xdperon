@@ -112,11 +112,12 @@ const char* xsk_error(void)
     return error_message;
 }
 
+// Takes back all that there is: less, and many streams would run out of buffers that the card is done with.
 static void reclaim_sent(struct xsk_transport* self)
 {
     struct xsk_ring_cons* completion = &self->queues[0].completion;
     uint32_t index;
-    const uint32_t sent = xsk_ring_cons__peek(completion, BATCH, &index);
+    const uint32_t sent = xsk_ring_cons__peek(completion, TX_FRAMES, &index);
     for (uint32_t i = 0; i < sent; ++i)
     {
         self->free_frames[self->free_count++] = *xsk_ring_cons__comp_addr(completion, index + i);
@@ -205,21 +206,35 @@ static void xsk_poll(struct transport* base, transport_handler handler, void* co
     }
 }
 
+bool xsk_has_room(struct transport* base, uint32_t count)
+{
+    struct xsk_transport* self = (struct xsk_transport*)base;
+    if (self->free_count < count)
+    {
+        reclaim_sent(self);
+    }
+    if (self->free_count < count)
+    {
+        ++self->full;
+        wake_transmit(self);
+        return false;
+    }
+    return true;
+}
+
 bool xsk_queue(struct transport* base, uint16_t from_port, const struct packet_address* to, const uint8_t* payload,
                size_t length)
 {
     struct xsk_transport* self = (struct xsk_transport*)base;
-    if (length > XSK_MAX_PAYLOAD)
+    if (length > XSK_MAX_PAYLOAD || !xsk_has_room(base, 1))
     {
         return false;
     }
+    // There is always a place, as the ring has one for each send buffer.
     uint32_t index;
-    if (self->free_count == 0 || xsk_ring_prod__reserve(&self->tx, 1, &index) != 1)
+    if (xsk_ring_prod__reserve(&self->tx, 1, &index) != 1)
     {
-        ++self->full;
-        reclaim_sent(self);
-        wake_transmit(self);
-        return false;
+        abort();
     }
     struct packet_address from = self->local;
     from.port = from_port;
@@ -424,6 +439,7 @@ static bool enable_busy_poll(int fd, int microseconds)
     return true;
 }
 
+_Static_assert(RING_SIZE >= TX_FRAMES, "the TX ring has a place for each send buffer");
 _Static_assert(XSK_MAX_PAYLOAD + PACKET_HEADER_LENGTH == FRAME_SIZE, "a payload and its headers fill a frame");
 
 // Registers the UMEM, stocks the fill ring and binds the socket. Returns a negative errno, with nothing left open.

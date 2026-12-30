@@ -28,6 +28,9 @@ enum
     MOST_BYTES = 1472, // a 1,500-byte MTU, less the IP and UDP headers
     SEND_BUFFERS = 2048,
     ROUNDS = 40,
+    BURSTS = 40, // as of so many streams of Aeron's, between two polls
+    BURST = 4,
+    PASSES = 200,
     QUEUES = 4 // of the interfaces that namespaces.sh makes for "queues"
 };
 
@@ -98,6 +101,7 @@ static void every_length(struct side* sender, struct side* receiver)
 static void fill(struct side* sender, struct side* receiver)
 {
     const uint64_t before = sender->sent;
+    CHECK(xsk_has_room(sender->transport, SEND_BUFFERS), "buffers were lost");
     while (queue_next(sender, receiver))
     {
         CHECK(sender->sent - before <= SEND_BUFFERS, "more datagrams than buffers");
@@ -108,6 +112,31 @@ static void fill(struct side* sender, struct side* receiver)
     for (int i = 0; i < SEND_BUFFERS / 16; ++i) // the last buffers come back
     {
         sender->transport->poll(sender->transport, on_datagram, receiver);
+    }
+}
+
+// Many small bursts between two polls of the sender. All of them arrive before the next poll, so there is always room.
+static void many_bursts(struct side* sender, struct side* receiver)
+{
+    const time_t give_up = time(NULL) + 20;
+    for (int pass = 0; pass < PASSES; ++pass)
+    {
+        sender->transport->poll(sender->transport, on_datagram, receiver);
+        for (int burst = 0; burst < BURSTS; ++burst)
+        {
+            CHECK(xsk_has_room(sender->transport, BURST), "pass %d, burst %d", pass, burst);
+            for (int i = 0; i < BURST; ++i)
+            {
+                CHECK(queue_next(sender, receiver), "pass %d, burst %d", pass, burst);
+            }
+            xsk_flush(sender->transport);
+            while (sender->received < sender->sent)
+            {
+                CHECK(time(NULL) < give_up, "%llu of %llu datagrams arrived", (unsigned long long)sender->received,
+                      (unsigned long long)sender->sent);
+                receiver->transport->poll(receiver->transport, on_datagram, sender);
+            }
+        }
     }
 }
 
@@ -185,6 +214,8 @@ int main(int count, char** arguments)
     open_side(&b, arguments[2], "10.96.0.2", 2, 0, generic);
     every_length(&a, &b);
     every_length(&b, &a);
+    many_bursts(&a, &b);
+    many_bursts(&b, &a);
     too_long(&a, &b);
     too_long(&b, &a);
     for (int round = 0; round < ROUNDS; ++round)
