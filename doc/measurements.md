@@ -102,8 +102,8 @@ until Aeron fell behind: a message not sent or lost, or a p99 of 1 ms or more. T
 UDP may hold a little more at its best, with `net.core.busy_read` and two threads: on 29 December that did better than
 this setup at 800k, and fell behind at 1.2M.
 
-Why xdperon now holds more than before is not known: it does more for each datagram. On the way there, medians of the three
-climbs, p50 / p99 in µs:
+Why xdperon now holds more than before is not known: it does more for each datagram. On the way there, medians of the
+three climbs, p50 / p99 in µs:
 
 | Messages a second | Before | Now |
 | --- | --- | --- |
@@ -154,8 +154,8 @@ to be sent until the client had it back, committed by the cluster. p50 / p99 in 
 
 That is a quarter of what Aeron alone holds over AF_XDP, so there the network is probably not the limit.
 
-In the second session of 29 December the AF_XDP runs came after the others, on the same hosts. seqeron's own document of this,
-`doc/records/plans/network-settings.md`, also has its Java driver.
+In the second session of 29 December the AF_XDP runs came after the others, on the same hosts. seqeron's own document of
+this, `doc/records/plans/network-settings.md`, also has its Java driver.
 
 ## The comparison
 
