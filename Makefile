@@ -37,6 +37,19 @@ $(BUILD)/libxdperon_aeron.so: $(AERON_SOURCES) $(HEADERS) $(wildcard aeron/*.h) 
 	$(CC) $(ALL_CFLAGS) -fPIC -shared -fvisibility=hidden -D_GNU_SOURCE -DXDP_OBJECT='"$(BUILD)/xdperon.bpf.o"' \
 		$(AERON_INCLUDES) $(AERON_SOURCES) -o $@ -lxdp -lbpf
 
+$(BUILD)/content: test/content.c test/contents.h | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE $(AERON_INCLUDES) test/content.c -o $@ \
+		-L$(AERON_BUILD)/lib -Wl,-rpath,$(abspath $(AERON_BUILD))/lib -laeron
+
+# The transport for tests: it ends the driver at the first misuse of memory, which must have $(CC)'s libasan preloaded.
+SANITIZE := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+aeron-sanitized:
+	$(MAKE) aeron BUILD=$(BUILD)/sanitized CFLAGS="-O1 -g $(SANITIZE)"
+
+$(BUILD)/socket: test/socket.c test/contents.h src/packet.c src/xsk.c $(HEADERS) $(BUILD)/xdperon.bpf.o
+	$(CC) $(ALL_CFLAGS) $(SANITIZE) -D_GNU_SOURCE -DXDP_OBJECT='"$(BUILD)/xdperon.bpf.o"' \
+		test/socket.c src/packet.c src/xsk.c -o $@ -lxdp -lbpf
+
 # The unit tests need no Linux headers.
 unit: | $(BUILD)
 	$(CC) $(ALL_CFLAGS) -fsanitize=address,undefined test/unit.c aeron/peers.c src/histogram.c src/packet.c -o $(BUILD)/unit
@@ -44,9 +57,9 @@ unit: | $(BUILD)
 
 check: unit
 	docker build -t xdperon:local .
-	docker run --rm --privileged xdperon:local test/namespaces.sh build/xdperon-ping
+	docker run --rm --privileged xdperon:local test/namespaces.sh build/xdperon-ping build/socket
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all aeron unit check clean
+.PHONY: all aeron aeron-sanitized unit check clean

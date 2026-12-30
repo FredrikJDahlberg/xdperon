@@ -4,7 +4,8 @@
 # Needs root: `make check` runs it in a container.
 set -euo pipefail
 
-PING="${1:?usage: namespaces.sh <xdperon-ping>}"
+PING="${1:?usage: namespaces.sh <xdperon-ping> <socket test>}"
+SOCKET="${2:?no socket test given}"
 OUT="$(mktemp -d)"
 PONG=
 
@@ -12,6 +13,7 @@ cleanup() {
     [[ -z "${PONG}" ]] || kill "${PONG}" 2>/dev/null || true
     ip netns del xdperon-a 2>/dev/null || true
     ip netns del xdperon-b 2>/dev/null || true
+    ip netns del xdperon-c 2>/dev/null || true
     rm -rf "${OUT}"
 }
 trap cleanup EXIT
@@ -23,6 +25,9 @@ ip -n xdperon-a addr add 10.99.0.1/24 dev veth-a
 ip -n xdperon-b addr add 10.99.0.2/24 dev veth-b
 ip -n xdperon-a link set veth-a up
 ip -n xdperon-b link set veth-b up
+# The kernel leaves checksums to a network card, which a veth pair does not have: AF_XDP would see them unfinished.
+ip netns exec xdperon-a ethtool -K veth-a tx off >/dev/null
+ip netns exec xdperon-b ethtool -K veth-b tx off >/dev/null
 
 fail() {
     echo "FAILED: $1"
@@ -82,4 +87,12 @@ sleep 0.5
 if ip -n xdperon-b link show veth-b | grep -q prog/xdp; then
     fail "the program outlived a killed process"
 fi
+
+# Both ends in one namespace, for one process.
+ip netns add xdperon-c
+ip -n xdperon-c link add veth-c type veth peer name veth-d
+ip -n xdperon-c link set veth-c up
+ip -n xdperon-c link set veth-d up
+printf '%-28s %s\n' "contents, all lengths" "$(ip netns exec xdperon-c "${SOCKET}" veth-c veth-d | tail -n 1)"
+printf '%-28s %s\n' "contents, generic" "$(ip netns exec xdperon-c "${SOCKET}" veth-c veth-d generic | tail -n 1)"
 echo "namespace tests passed"

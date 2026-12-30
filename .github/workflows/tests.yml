@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   ping:
-    name: unit tests and xdperon-ping
+    name: unit tests, xdperon-ping and the AF_XDP socket
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -38,8 +38,8 @@ jobs:
       - name: Install the libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang gcc g++ iproute2 libbpf-dev libbsd-dev libxdp-dev \
-            linux-libc-dev make uuid-dev zlib1g-dev
+          sudo apt-get install -y --no-install-recommends clang ethtool gcc g++ iproute2 libbpf-dev libbsd-dev \
+            libxdp-dev linux-libc-dev make uuid-dev zlib1g-dev
 
       - name: Build Aeron
         run: |
@@ -51,8 +51,14 @@ jobs:
           cmake --build "${AERON}/build" -j "$(nproc)" \
             --target aeronmd cping cpong streaming_publisher rate_subscriber
 
-      - name: Build the transport
-        run: make aeron
+      - name: Build the transport, plain and with the memory checker
+        run: make aeron aeron-sanitized build/content
 
-      - name: Run Aeron's samples over it
-        run: sudo test/aeron.sh "${AERON}/build/binaries" build/libxdperon_aeron.so
+      - name: Run Aeron over it
+        run: sudo test/aeron.sh "${AERON}/build/binaries" build/libxdperon_aeron.so build/content
+
+      # Without the streams and the unbound sockets, which are about speed.
+      - name: Run Aeron over it with the memory checker
+        run: |
+          sudo DRIVER_ENV="LD_PRELOAD=$(gcc -print-file-name=libasan.so)" test/aeron.sh "${AERON}/build/binaries" \
+            build/sanitized/libxdperon_aeron.so build/content ping others contents churn

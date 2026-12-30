@@ -1,6 +1,7 @@
 # Measurements
 
-All that was measured, for the results in the [readme](../README.md#results).
+All that was measured, for the results in the [readme](../README.md#results). It was before xdperon verified the
+checksums of what it receives, which adds to the AF_XDP figures; how much has not been measured on these hosts.
 
 ## `xdperon-ping`
 

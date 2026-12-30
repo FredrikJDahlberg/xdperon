@@ -73,6 +73,8 @@ for m in 0 1 2; do
     ip -n "${ID}s" link set "p${m}" up
     ip -n "${ID}${m}" addr add "${IP[m]}/24" dev "h${m}"
     ip -n "${ID}${m}" link set "h${m}" up
+    # The kernel leaves checksums to a network card, which veth has not: AF_XDP would see them unfinished.
+    ip netns exec "${ID}${m}" ethtool -K "h${m}" tx off >/dev/null
     [[ "${NET}" == flat ]] || ip -n "${ID}${m}" route add default via "10.97.${m}.254"
 done
 [[ "${NET}" == flat ]] || ip netns exec "${ID}s" sysctl -qw net.ipv4.ip_forward=1

@@ -15,7 +15,8 @@ sees them.
 Measured on EC2 on 29 December 2026, between c6in.8xlarge in one placement group, with 100-byte messages, Amazon's `ena`
 driver 3.0.0 with zero-copy, and no interrupt delay. UDP is at its best settings, with busy polling where that helped.
 Latencies are p50 / p99 in µs. No message was lost at a rate shown. How it was measured, and everything else that was
-tried, is in [`doc/measurements.md`](doc/measurements.md).
+tried, is in [`doc/measurements.md`](doc/measurements.md). xdperon did not verify the checksums of what it received
+then, as it does now.
 
 **Aeron**, a round trip between two clients on two hosts:
 
@@ -65,7 +66,8 @@ on a real network card.
 ## Building and testing
 
 `make check` works from any host with docker. It builds in an Ubuntu 24.04 container and runs every mix of transports
-between two network namespaces. The latencies it prints are of a virtual link and say nothing about a real network.
+between two network namespaces, then compares every byte of what two AF_XDP sockets send each other, at all lengths and
+with the send buffers filled. The latencies it prints are of a virtual link and say nothing about a real network.
 
 On a Linux host:
 
@@ -126,11 +128,17 @@ sudo env AERON_DRIVER_DYNAMIC_LIBRARIES=$PWD/build/libxdperon_aeron.so \
 - **A channel's socket is looked at every few milliseconds**, as each look is a system call, and on every pass while it
   has something to give. So the first datagram that comes that way may wait: one from this host to its own address, or
   one that arrives on another queue than the socket's, as below.
+- **Damaged datagrams are dropped**, by their IP and UDP checksums, as the kernel would. `XDPERON_REPORT` counts them.
+  A kernel that sends over a virtual link, such as veth, may leave the checksum unfinished, and then all of its
+  datagrams are dropped: turn that off at the sender with `ethtool -K <interface> tx off`.
 - `AERON_SOCKET_SO_RCVBUF` still limits the receiver window, though AF_XDP does not use that buffer. The socket options
   for the type of service have no effect on what AF_XDP sends.
 
-`sudo test/aeron.sh <aeron's binaries> build/libxdperon_aeron.so` runs Aeron's own samples between two drivers. It
-needs their CMake build, and about 1 GB in `/dev/shm`.
+`sudo test/aeron.sh <aeron's binaries> build/libxdperon_aeron.so build/content` runs Aeron's own samples between two
+drivers, and `test/content.c`, which compares every byte: over a network that loses, repeats, reorders and damages
+packets, and while channels are opened and closed beside a stream. It needs Aeron's CMake build, `make build/content`,
+`ethtool`, and about 1 GB in `/dev/shm`. `make aeron-sanitized` builds the transport with a memory checker for it.
+GitHub runs it all on each push.
 
 `sudo test/cluster.sh <aeron's binaries> build/libxdperon_aeron.so <seqeron> <flat|routed> xdp` runs a three-member
 [seqeron](https://github.com/FredrikJDahlberg/seqeron) cluster, an Aeron Cluster, on simulated hosts in one subnet or
@@ -165,7 +173,7 @@ runs to make are in [`doc/measurements.md`](doc/measurements.md#the-comparison).
 ## Limits
 
 For `xdperon-ping`: IPv4 without options, one queue, one peer on the same subnet (or `--peer-mac` with the gateway's
-address), and payloads of 24 to 1,458 bytes. Received checksums are not verified.
+address), and payloads of 24 to 1,458 bytes.
 
 Not tested: network cards other than ENA, and more than three hosts on a real network.
 

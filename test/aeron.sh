@@ -1,15 +1,26 @@
 #!/usr/bin/env bash
-# Runs Aeron's own samples between two unchanged media drivers, in network namespaces joined by a veth pair: over
-# AF_XDP, over UDP, and mixed. It checks that messages get through, that AF_XDP carried them, and that nothing is left
-# behind; veth's speed says nothing about a real network's. Needs root. DRIVER_ENV="NAME=value ..." reaches the drivers.
+# Runs Aeron's own samples and test/content.c between two unchanged media drivers, in network namespaces joined by a
+# bridge: over AF_XDP, over UDP, and mixed. It checks that messages get through, that AF_XDP carried them, and that
+# nothing is left behind; this network's speed says nothing about a real one's. Needs root.
+# DRIVER_ENV="NAME=value ..." reaches the drivers.
+#
+#   ping      round trips, by every mix of transports
+#   stream    one way, as fast as it goes
+#   others    a killed peer, channels that AF_XDP cannot carry, and settings that must be refused
+#   contents  every byte compared, over a network that loses, repeats, reorders and damages packets
+#   churn     channels opened and closed beside a stream at full speed, some with datagrams still on their way, and
+#             every byte compared
+#   unbound   round trips from sockets bound to no address, and what they cost in system calls
 set -euo pipefail
 
-BINARIES="${1:?usage: aeron.sh <aeron binaries> <libxdperon_aeron.so> [test...]}"
+BINARIES="${1:?usage: aeron.sh <aeron binaries> <libxdperon_aeron.so> <content test> [test...]}"
 LIBRARY="$(realpath "${2:?no library given}")"
-shift 2
+CONTENT="$(realpath "${3:?no content test given}")"
+shift 3
 ID="xa$$"
 A="${ID}a"
 B="${ID}b"
+NETWORK="${ID}n"
 OUT="$(mktemp -d)"
 declare -A DRIVER=()
 
@@ -20,19 +31,30 @@ cleanup() {
     done
     ip netns del "${A}" 2>/dev/null || true
     ip netns del "${B}" 2>/dev/null || true
+    ip netns del "${NETWORK}" 2>/dev/null || true
     rm -rf "${OUT}" "/dev/shm/${ID}"
 }
 trap cleanup EXIT
 
 ip netns add "${A}"
 ip netns add "${B}"
-ip link add veth-a netns "${A}" type veth peer name veth-b netns "${B}"
+ip netns add "${NETWORK}"
+ip -n "${NETWORK}" link add bridge type bridge
+ip -n "${NETWORK}" link set bridge up
+ip link add veth-a netns "${A}" type veth peer name to-a netns "${NETWORK}"
+ip link add veth-b netns "${B}" type veth peer name to-b netns "${NETWORK}"
 ip -n "${A}" addr add 10.98.0.1/24 dev veth-a
 ip -n "${B}" addr add 10.98.0.2/24 dev veth-b
 for side in "${A} veth-a" "${B} veth-b"; do
     read -r space device <<<"${side}"
     ip -n "${space}" link set lo up
     ip -n "${space}" link set "${device}" up
+    ip -n "${NETWORK}" link set "to-${device#veth-}" master bridge up
+    # The kernel leaves checksums to a network card, which veth has not: AF_XDP would see them unfinished.
+    ip netns exec "${space}" ethtool -K "${device}" tx off >/dev/null
+    # Half a datagram whose other fragment is lost waits 30 s for it. With the usual 4 MB for them, a second or two of
+    # losses stops all datagrams that are split, over UDP as well.
+    ip netns exec "${space}" sysctl -qw net.ipv4.ipfrag_high_thresh=268435456
 done
 mkdir -p "/dev/shm/${ID}"
 
@@ -217,6 +239,74 @@ unbound() {
     done
 }
 
+# contents <name> <a's transport> <b's transport> <rounds> <messages> <most bytes> [variables...]
+contents() {
+    local name="$1" kind_a="$2" kind_b="$3"
+    local test=(10.98.0.2 20130 3000 "$4" "$5" "$6")
+    shift 6
+    rm -f "${OUT}"/*
+    start_driver a "${kind_a}" "$@"
+    start_driver b "${kind_b}" "$@"
+    (in_space a timeout 60 "${CONTENT}" send "${test[@]}") >"${OUT}/sender" 2>&1 &
+    local sender=$!
+    (in_space b timeout 60 "${CONTENT}" check "${test[@]}") >"${OUT}/checker" 2>&1 || fail "${name}: checker"
+    wait "${sender}" || fail "${name}: sender"
+    stop_driver a
+    stop_driver b
+    printf '%-24s passed: %s\n' "${name}" "$(cat "${OUT}/checker")"
+}
+
+# The bridge does the harm, as AF_XDP's sends pass a host's own queueing by. Of the packets that are held back a
+# millisecond, those behind overtake them. "corrupt" changes one bit.
+harm_network() {
+    local port
+    for port in to-a to-b; do
+        ip netns exec "${NETWORK}" tc qdisc replace dev "${port}" root netem limit 100000 \
+            loss 1% duplicate 1% corrupt 1% delay 1ms reorder 90% || fail "netem"
+    done
+}
+heal_network() {
+    local port
+    for port in to-a to-b; do
+        ip netns exec "${NETWORK}" tc qdisc del dev "${port}" root
+    done
+}
+noticed_damage() {
+    grep -q '^xsk: dropped [1-9][0-9]* datagrams with a wrong checksum' "${OUT}/driver-$1" ||
+        fail "driver $1 noticed no damage"
+}
+
+# A stream runs until it is told to stop, and must still be right.
+churn() {
+    rm -f "${OUT}"/*
+    start_driver a xdp
+    start_driver b xdp
+    local stream=(10.98.0.2 20140 5000 1 0 200) channels=(10.98.0.2 20130 3000 200 50 3000)
+    local cut_short=(10.98.0.2 20150 4000 50 400 3000) sender checker opener leaver
+    (in_space a "${CONTENT}" send "${stream[@]}") >"${OUT}/sender" 2>&1 &
+    sender=$!
+    (in_space b "${CONTENT}" check "${stream[@]}") >"${OUT}/checker" 2>&1 &
+    checker=$!
+    (in_space a timeout 60 "${CONTENT}" send "${channels[@]}") >"${OUT}/opener" 2>&1 &
+    opener=$!
+    (in_space a timeout 60 "${CONTENT}" send "${cut_short[@]}") >"${OUT}/cut-short" 2>&1 &
+    (in_space b timeout 60 "${CONTENT}" leave "${cut_short[@]}") >"${OUT}/leaver" 2>&1 &
+    leaver=$!
+    (in_space b timeout 60 "${CONTENT}" check "${channels[@]}") >"${OUT}/channels" 2>&1 || fail "churn: channels"
+    wait "${opener}" || fail "churn: opener"
+    wait "${leaver}" || fail "churn: leaver"
+    kill -INT "${checker}" || fail "churn: the stream ended"
+    wait "${checker}" || fail "churn: the stream"
+    kill -INT "${sender}"
+    wait "${sender}" || fail "churn: the stream's sender"
+    stop_driver a
+    stop_driver b
+    carried_by_xdp a
+    carried_by_xdp b
+    printf '%-24s passed: %s, beside a stream that %s\n' "channels under load" "$(cat "${OUT}/channels")" \
+        "$(cat "${OUT}/checker")"
+}
+
 # refused <name> <message> <variables...>
 refused() {
     local name="$1" message="$2"
@@ -254,17 +344,33 @@ run() {
         restart
         loopback
         own_address
-        unbound
         refused "dedicated threads" "one thread" XDPERON_INTERFACE=veth-a AERON_THREADING_MODE=DEDICATED
         refused "no interface" "XDPERON_INTERFACE must" X=1
         refused "unknown interface" "nosuch0" XDPERON_INTERFACE=nosuch0
         refused "bad queue" "XDPERON_QUEUE must" XDPERON_INTERFACE=veth-a XDPERON_QUEUE=x
         ;;
+    contents)
+        harm_network
+        contents "contents, udp" udp udp 1 20000 5000
+        contents "contents, xdp" xdp xdp 1 20000 5000
+        noticed_damage a
+        noticed_damage b
+        contents "contents, xdp to udp" xdp udp 1 20000 5000
+        contents "contents, udp to xdp" udp xdp 1 20000 5000
+        # The largest datagrams that AF_XDP carries, 1,472 bytes, and the smallest that the kernel must split.
+        contents "contents, MTU 1472" xdp xdp 1 20000 5000 AERON_MTU_LENGTH=1472
+        carried_by_xdp a
+        contents "contents, MTU 1504" xdp xdp 1 20000 5000 AERON_MTU_LENGTH=1504
+        contents "contents, many channels" xdp xdp 40 50 5000
+        heal_network
+        ;;
+    churn) churn ;;
+    unbound) unbound ;;
     *) fail "no test named $1" ;;
     esac
 }
 
-(($#)) || set -- ping stream others
+(($#)) || set -- ping stream others contents churn unbound
 for name in "$@"; do
     run "${name}"
 done
