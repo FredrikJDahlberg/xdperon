@@ -5,9 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../aeron/peers.h"
+#include "../core/packet.h"
+#include "../core/peers.h"
 #include "../src/histogram.h"
-#include "../src/packet.h"
 
 #define CHECK(condition)                                                                                               \
     do                                                                                                                 \

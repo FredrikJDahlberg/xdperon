@@ -13,8 +13,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../core/transport.h"
 #include "histogram.h"
-#include "transport.h"
+#include "udp.h"
 
 #define MAGIC 0x70646278u
 #define REPLY_TIMEOUT_NS 100000000ull // closed loop: the ping counts as lost after this

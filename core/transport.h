@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// One UDP endpoint, over a kernel socket or AF_XDP. For one thread; nothing blocks.
+// The interface of libxdperon.a: one UDP endpoint over AF_XDP. For one thread; polling and sending do not block.
+// struct transport is apart from AF_XDP, so that a program can put another kind of socket behind it.
 #ifndef XDPERON_TRANSPORT_H
 #define XDPERON_TRANSPORT_H
 
@@ -41,9 +42,6 @@ struct transport
     void (*close)(struct transport* self);
 };
 
-// Exits the process with a message when it cannot open.
-struct transport* udp_open(const struct transport_options* options);
-
 // Returns NULL when it cannot open, and xsk_error() says why. Without a local port it receives nothing until one is
 // added.
 struct transport* xsk_open(const struct transport_options* options);
@@ -70,7 +68,5 @@ void xsk_count(struct transport* self, struct xsk_counts* counts);
 
 // Fills in the MAC address of an IPv4 neighbour on the interface, asking for it if need be.
 bool resolve_mac(const char* interface, struct packet_address* peer);
-
-__attribute__((noreturn, format(printf, 1, 2))) void fail(const char* format, ...);
 
 #endif
