@@ -3,17 +3,17 @@
 // and a subscription of its own, on a stream of its own; the rounds take turns on a few ports, so that ports are closed
 // and opened again. "leave" is a subscriber that goes when it has half of a round, with the rest still on its way. The
 // media driver is found by AERON_DIR.
-#include <errno.h>
 #include <sched.h>
-#include <signal.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
 #include "aeronc.h"
 
+#include "../src/tool.h"
 #include "contents.h"
+
+const char tool_name[] = "content";
 
 enum
 {
@@ -23,28 +23,10 @@ enum
     PATIENCE_S = 20
 };
 
-static volatile sig_atomic_t running = 1;
 static uint8_t message[MOST_BYTES];
 static uint64_t received;
 static uint64_t round_number;
 static size_t most_bytes;
-
-__attribute__((noreturn, format(printf, 1, 2))) static void fail(const char* format, ...)
-{
-    va_list arguments;
-    va_start(arguments, format);
-    fputs("content: ", stderr);
-    vfprintf(stderr, format, arguments);
-    fputc('\n', stderr);
-    va_end(arguments);
-    exit(1);
-}
-
-static void stop(int signal)
-{
-    (void)signal;
-    running = 0;
-}
 
 static uint64_t number_of(uint64_t round, uint64_t sequence)
 {
@@ -184,8 +166,7 @@ int main(int count, char** arguments)
     {
         fail("at most %d bytes", MOST_BYTES);
     }
-    const struct sigaction action = { .sa_handler = stop };
-    sigaction(SIGINT, &action, NULL);
+    stop_on_signals();
 
     aeron_context_t* context;
     aeron_t* aeron;

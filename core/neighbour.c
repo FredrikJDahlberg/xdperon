@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// Looks a peer's MAC address up in the kernel's ARP table, after sending it a datagram to make the kernel ask.
+// This host's address, and its neighbours' MAC addresses: those are looked up in the kernel's ARP table, after sending
+// a datagram to make the kernel ask.
 #include <arpa/inet.h>
+#include <errno.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -16,6 +20,23 @@ enum
     DISCARD_PORT = 9,
     ARP_COMPLETE = 0x2
 };
+
+bool find_interface_ip(const char* interface, uint32_t* ip)
+{
+    struct ifreq request = { .ifr_addr.sa_family = AF_INET };
+    strncpy(request.ifr_name, interface, IFNAMSIZ - 1);
+    const int any = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (any < 0)
+    {
+        return false;
+    }
+    const bool found = ioctl(any, SIOCGIFADDR, &request) == 0;
+    const int reason = errno;
+    close(any);
+    errno = reason;
+    *ip = found ? ((const struct sockaddr_in*)&request.ifr_addr)->sin_addr.s_addr : 0;
+    return found;
+}
 
 static bool look_up(const char* interface, const char* ip, uint8_t* mac)
 {

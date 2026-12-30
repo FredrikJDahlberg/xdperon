@@ -10,15 +10,12 @@
 // the same one: its threading mode SHARED_NETWORK, SHARED or INVOKER. The conductor opens and closes channels on a
 // thread of its own and touches only the map of ports.
 #include <errno.h>
-#include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
 
 #include "aeron_driver_context.h"
 #include "media/aeron_udp_channel_transport.h"
@@ -30,7 +27,6 @@
 
 enum
 {
-    IP_AND_UDP_LENGTH = 28,
     SOCKET_ACTIVE_MS = 1000, // well above the 100 to 200 ms between Aeron's heartbeats and status messages
     COUNT_INTERVAL_MS = 1000,
     COUNTER_TYPE_ID = 7880, // Aeron leaves those from 1000 to others
@@ -198,45 +194,31 @@ static int open_engine(aeron_driver_context_t* context)
     }
     options.copy = !copy || strcmp(copy, "auto") == 0 ? COPY_AUTO : strcmp(copy, "on") == 0 ? COPY_FORCE : COPY_ZERO;
 
-    struct ifreq address = { 0 };
-    strncpy(address.ifr_name, interface, IFNAMSIZ - 1);
-    address.ifr_addr.sa_family = AF_INET;
-    struct ifreq mtu = address;
-    const int any = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    const bool found = any >= 0 && ioctl(any, SIOCGIFADDR, &address) == 0 && ioctl(any, SIOCGIFMTU, &mtu) == 0;
-    const int reason = errno;
-    if (any >= 0)
+    if (!find_interface_ip(interface, &options.local_ip))
     {
-        close(any);
-    }
-    if (!found)
-    {
-        AERON_SET_ERR(reason, "cannot read the IPv4 address and MTU of %s", interface);
+        AERON_SET_ERR(errno, "cannot read the IPv4 address of %s", interface);
         return -1;
     }
 
     memset(&engine, 0, sizeof(engine));
-    engine.ip = ((const struct sockaddr_in*)&address.ifr_addr)->sin_addr.s_addr;
-    engine.max_payload = (size_t)mtu.ifr_mtu - IP_AND_UDP_LENGTH;
-    if (engine.max_payload > MAX_FRAME_PAYLOAD)
-    {
-        engine.max_payload = MAX_FRAME_PAYLOAD;
-    }
+    engine.ip = options.local_ip;
     engine.now_ms = coarse_ms();
     engine.report = report;
-    options.local_ip = engine.ip;
     engine.xsk = xsk_open(&options);
     if (!engine.xsk)
     {
         AERON_SET_ERR(EIO, "%s", xsk_error());
         return -1;
     }
+    const size_t fits = xsk_max_payload(engine.xsk);
+    engine.max_payload = fits < MAX_FRAME_PAYLOAD ? fits : MAX_FRAME_PAYLOAD;
     if (allocate_counters(context->counters_manager) < 0)
     {
         engine.xsk->close(engine.xsk);
         engine.xsk = NULL;
         return -1;
     }
+    printf("xsk: %s\n", xsk_description(engine.xsk));
     return 0;
 }
 

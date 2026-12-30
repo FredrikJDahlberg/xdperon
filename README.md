@@ -117,8 +117,10 @@ cc -I core program.c build/libxdperon.a -lxdp -lbpf
 - **One `xsk_open` for each interface**, as each attaches its own XDP program. It receives on one queue, or on all with
   `ALL_QUEUES`, and sends on the first.
 - **The caller finds MAC addresses**, with `resolve_mac` or by learning them from what arrives, as `core/peers.h` does.
-- **The caller keeps payloads within the interface's MTU**, less 28 bytes: sending checks only that they fit a buffer,
-  `XSK_MAX_PAYLOAD`.
+- **A payload that does not fit the interface's MTU is refused.** `xsk_max_payload` gives the most, from the MTU at the
+  time of opening.
+- **The library prints nothing** but in `report`. `xsk_error` says why something failed, and `xsk_description` what was
+  opened. libbpf's own messages go where the program sends them.
 - **It does not reserve ports.** The kernel may give the same one to another program.
 
 ## With Aeron

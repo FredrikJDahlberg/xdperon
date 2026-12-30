@@ -39,7 +39,8 @@ enum
     FILL_RING_SIZE = 2 * RX_FRAMES, // see refilling in receive
     BATCH = 64,
     BIND_ATTEMPTS = 40, // 50 ms apart
-    DROP_FILES = 3
+    DROP_FILES = 3,
+    IP_AND_UDP_LENGTH = 28
 };
 
 // The compiled XDP program, so the binary needs no other file. The symbols are global because arm64's linker gives
@@ -97,6 +98,8 @@ struct xsk_transport
     uint64_t free_frames[TX_FRAMES];
     uint32_t free_count;
     struct packet_address local;
+    size_t max_payload;
+    char description[96];
     uint64_t damaged;
     uint64_t full;
     uint64_t wake_failures;
@@ -233,7 +236,7 @@ bool xsk_queue(struct transport* base, uint16_t from_port, const struct packet_a
                size_t length)
 {
     struct xsk_transport* self = (struct xsk_transport*)base;
-    if (length > XSK_MAX_PAYLOAD || !xsk_has_room(base, 1))
+    if (length > self->max_payload || !xsk_has_room(base, 1))
     {
         return false;
     }
@@ -400,6 +403,16 @@ static void xsk_report(struct transport* base)
     }
 }
 
+const char* xsk_description(const struct transport* base)
+{
+    return ((const struct xsk_transport*)base)->description;
+}
+
+size_t xsk_max_payload(const struct transport* base)
+{
+    return ((const struct xsk_transport*)base)->max_payload;
+}
+
 static void xsk_close(struct transport* base)
 {
     struct xsk_transport* self = (struct xsk_transport*)base;
@@ -432,16 +445,10 @@ static void xsk_close(struct transport* base)
     free(self);
 }
 
-static int print_warning(enum libbpf_print_level level, const char* format, va_list arguments)
-{
-    return level == LIBBPF_WARN ? vfprintf(stderr, format, arguments) : 0;
-}
-
 // Attaches through a link, which the kernel removes with the process however it ends. An XDP program already on the
 // interface is left alone and makes this fail.
 static bool attach_program(struct xsk_transport* self, const struct transport_options* options, int interface)
 {
-    libbpf_set_print(print_warning);
     self->program = bpf_object__open_mem(xdp_object, (size_t)(xdp_object_end - xdp_object), NULL);
     if (!self->program || bpf_object__load(self->program))
     {
@@ -485,7 +492,6 @@ static bool enable_busy_poll(int fd, int microseconds)
 }
 
 _Static_assert(RING_SIZE >= TX_FRAMES, "the TX ring has a place for each send buffer");
-_Static_assert(XSK_MAX_PAYLOAD + PACKET_HEADER_LENGTH == FRAME_SIZE, "a payload and its headers fill a frame");
 
 // Registers the UMEM, stocks the fill ring and binds the socket. Returns a negative errno, with nothing left open.
 static int bind_queue(struct xsk_transport* self, struct queue* queue, const struct transport_options* options)
@@ -577,15 +583,16 @@ static bool is_zero_copy(const struct queue* queue)
     return bound.flags & XDP_OPTIONS_ZEROCOPY;
 }
 
-// Reads the interface's MAC address, and how many queues it receives on: 1 when its driver does not say.
-static bool read_interface(const char* interface, uint8_t* mac, uint32_t* queues)
+// Reads the interface's MAC address, its MTU, and how many queues it receives on: 1 when its driver does not say.
+static bool read_interface(const char* interface, uint8_t* mac, size_t* mtu, uint32_t* queues)
 {
     struct ifreq request = { 0 };
     strncpy(request.ifr_name, interface, IFNAMSIZ - 1);
     const int any = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (any < 0 || ioctl(any, SIOCGIFHWADDR, &request))
+    struct ifreq mtu_request = request;
+    if (any < 0 || ioctl(any, SIOCGIFHWADDR, &request) || ioctl(any, SIOCGIFMTU, &mtu_request))
     {
-        failed("cannot read the address of %s: %s", interface, strerror(errno));
+        failed("cannot read the address and MTU of %s: %s", interface, strerror(errno));
         if (any >= 0)
         {
             close(any);
@@ -593,6 +600,7 @@ static bool read_interface(const char* interface, uint8_t* mac, uint32_t* queues
         return false;
     }
     memcpy(mac, request.ifr_hwaddr.sa_data, PACKET_MAC_LENGTH);
+    *mtu = (size_t)mtu_request.ifr_mtu;
 
     struct ethtool_channels channels = { .cmd = ETHTOOL_GCHANNELS };
     request.ifr_data = (void*)&channels;
@@ -606,11 +614,14 @@ static bool open_sockets(struct xsk_transport* self, const struct transport_opti
 {
     self->local.ip = options->local_ip;
     self->local.port = options->local_port;
+    size_t mtu;
     uint32_t queues;
-    if (!read_interface(options->interface, self->local.mac, &queues))
+    if (!read_interface(options->interface, self->local.mac, &mtu, &queues))
     {
         return false;
     }
+    const size_t most = FRAME_SIZE - PACKET_HEADER_LENGTH;
+    self->max_payload = mtu - IP_AND_UDP_LENGTH < most ? mtu - IP_AND_UDP_LENGTH : most;
     uint32_t first = 0;
     if (options->queue != ALL_QUEUES)
     {
@@ -647,12 +658,13 @@ static bool open_sockets(struct xsk_transport* self, const struct transport_opti
     self->busy_poll = options->busy_poll_us != 0;
     open_interface_drops(self, options->interface);
 
-    printf("xsk: %s queue %u", options->interface, first);
+    char last[16] = "";
     if (queues > 1)
     {
-        printf(" to %u", first + queues - 1);
+        snprintf(last, sizeof(last), " to %u", first + queues - 1);
     }
-    printf(", %s XDP, %s\n", options->generic_xdp ? "generic" : "native", zero_copy ? "zero-copy" : "copy mode");
+    snprintf(self->description, sizeof(self->description), "%s queue %u%s, %s XDP, %s", options->interface, first, last,
+             options->generic_xdp ? "generic" : "native", zero_copy ? "zero-copy" : "copy mode");
     return true;
 }
 

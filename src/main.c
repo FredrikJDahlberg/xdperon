@@ -3,20 +3,20 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <getopt.h>
-#include <ifaddrs.h>
-#include <signal.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "../core/transport.h"
 #include "histogram.h"
+#include "tool.h"
 #include "udp.h"
 
+const char tool_name[] = "xdperon-ping";
+
+#define MAX_PAYLOAD 1458 // a 1,500-byte Ethernet frame, less the headers
 #define MAGIC 0x70646278u
 #define REPLY_TIMEOUT_NS 100000000ull // closed loop: the ping counts as lost after this
 #define DRAIN_NS 200000000ull
@@ -62,34 +62,8 @@ struct ping_state
     uint64_t seen[SEEN]; // the last sequence received in each place, plus 1
 };
 
-static volatile sig_atomic_t running = 1;
-
-void fail(const char* format, ...)
-{
-    va_list arguments;
-    va_start(arguments, format);
-    fputs("xdperon-ping: ", stderr);
-    vfprintf(stderr, format, arguments);
-    fputc('\n', stderr);
-    va_end(arguments);
-    exit(1);
-}
-
-static void stop(int signal)
-{
-    (void)signal;
-    running = 0;
-}
-
-static uint64_t now_ns(void)
-{
-    struct timespec time;
-    clock_gettime(CLOCK_MONOTONIC, &time);
-    return (uint64_t)time.tv_sec * 1000000000ull + (uint64_t)time.tv_nsec;
-}
-
-static void on_ping(void* context, const struct packet_address* from, const struct packet_address* to,
-                    uint8_t* payload, size_t length)
+static void on_ping(void* context, const struct packet_address* from, const struct packet_address* to, uint8_t* payload,
+                    size_t length)
 {
     (void)to;
     struct pong_state* state = context;
@@ -113,8 +87,8 @@ static void on_ping(void* context, const struct packet_address* from, const stru
     }
 }
 
-static void on_pong(void* context, const struct packet_address* from, const struct packet_address* to,
-                    uint8_t* payload, size_t length)
+static void on_pong(void* context, const struct packet_address* from, const struct packet_address* to, uint8_t* payload,
+                    size_t length)
 {
     (void)to;
     (void)from;
@@ -215,14 +189,10 @@ static void run_ping(struct transport* transport, const struct arguments* argume
         transport->poll(transport, on_pong, &state);
     }
 
-    const struct histogram* latency = &state.latency;
     printf("ping: sent %llu, lost %lld, reordered %llu, duplicated %llu, refused %llu\n", (unsigned long long)sent,
            (long long)(sent - state.received), (unsigned long long)state.reordered,
            (unsigned long long)state.duplicates, (unsigned long long)refused);
-    printf("latency us: p50 %.1f  p99 %.1f  p99.9 %.1f  max %.1f  (%llu round trips)\n",
-           (double)histogram_percentile(latency, 50) / 1000, (double)histogram_percentile(latency, 99) / 1000,
-           (double)histogram_percentile(latency, 99.9) / 1000, (double)latency->max / 1000,
-           (unsigned long long)latency->count);
+    print_latency(&state.latency);
 }
 
 static void usage(FILE* out)
@@ -245,19 +215,6 @@ static void usage(FILE* out)
           out);
 }
 
-static uint64_t number(const char* option, const char* text, uint64_t least, uint64_t most)
-{
-    char* end;
-    errno = 0;
-    const unsigned long long value = strtoull(text, &end, 10);
-    if (errno || end == text || *end || *text == '-' || value < least || value > most)
-    {
-        fail("--%s takes a number from %llu to %llu, not '%s'", option, (unsigned long long)least,
-             (unsigned long long)most, text);
-    }
-    return value;
-}
-
 static void parse_peer(const char* text, struct packet_address* peer)
 {
     char host[INET_ADDRSTRLEN] = "";
@@ -273,7 +230,7 @@ static void parse_peer(const char* text, struct packet_address* peer)
     }
     if (colon)
     {
-        peer->port = htons((uint16_t)number("peer", colon + 1, 1, 65535));
+        peer->port = htons((uint16_t)parse_number("--peer", colon + 1, 1, 65535));
     }
 }
 
@@ -290,29 +247,6 @@ static void parse_mac(const char* text, uint8_t* mac)
     {
         mac[i] = (uint8_t)bytes[i];
     }
-}
-
-static uint32_t interface_address(const char* interface)
-{
-    struct ifaddrs* all;
-    uint32_t address = 0;
-    if (getifaddrs(&all))
-    {
-        fail("getifaddrs: %s", strerror(errno));
-    }
-    for (const struct ifaddrs* one = all; one && !address; one = one->ifa_next)
-    {
-        if (one->ifa_addr && one->ifa_addr->sa_family == AF_INET && strcmp(one->ifa_name, interface) == 0)
-        {
-            address = ((const struct sockaddr_in*)(const void*)one->ifa_addr)->sin_addr.s_addr;
-        }
-    }
-    freeifaddrs(all);
-    if (!address)
-    {
-        fail("%s has no IPv4 address", interface);
-    }
-    return address;
 }
 
 static struct arguments parse_arguments(int argc, char** argv)
@@ -353,10 +287,10 @@ static struct arguments parse_arguments(int argc, char** argv)
                 arguments.transport.interface = optarg;
                 break;
             case 'p':
-                arguments.transport.local_port = htons((uint16_t)number("port", optarg, 1, 65535));
+                arguments.transport.local_port = htons((uint16_t)parse_number("--port", optarg, 1, 65535));
                 break;
             case 'q':
-                arguments.transport.queue = (int)number("queue", optarg, 0, 255);
+                arguments.transport.queue = (int)parse_number("--queue", optarg, 0, 255);
                 break;
             case 'c':
                 arguments.transport.copy = strcmp(optarg, "on") == 0    ? COPY_FORCE
@@ -371,7 +305,7 @@ static struct arguments parse_arguments(int argc, char** argv)
                 arguments.transport.generic_xdp = true;
                 break;
             case 'b':
-                arguments.transport.busy_poll_us = (int)number("busy-poll", optarg, 0, 10000);
+                arguments.transport.busy_poll_us = (int)parse_number("--busy-poll", optarg, 0, 10000);
                 break;
             case 'a':
                 parse_peer(optarg, &arguments.peer);
@@ -381,16 +315,16 @@ static struct arguments parse_arguments(int argc, char** argv)
                 arguments.has_peer_mac = true;
                 break;
             case 'r':
-                arguments.rate = number("rate", optarg, 0, 100000000);
+                arguments.rate = parse_number("--rate", optarg, 0, 100000000);
                 break;
             case 's':
-                arguments.seconds = number("seconds", optarg, 1, 86400);
+                arguments.seconds = parse_number("--seconds", optarg, 1, 86400);
                 break;
             case 'w':
-                arguments.warmup_seconds = number("warmup", optarg, 0, 3600);
+                arguments.warmup_seconds = parse_number("--warmup", optarg, 0, 3600);
                 break;
             case 'z':
-                arguments.size = (size_t)number("size", optarg, sizeof(struct message), MAX_PAYLOAD);
+                arguments.size = (size_t)parse_number("--size", optarg, sizeof(struct message), MAX_PAYLOAD);
                 break;
             case 'h':
                 usage(stdout);
@@ -415,7 +349,10 @@ static struct arguments parse_arguments(int argc, char** argv)
     {
         arguments.transport.local_port = htons(arguments.ping ? 40101 : 40100);
     }
-    arguments.transport.local_ip = interface_address(arguments.transport.interface);
+    if (!find_interface_ip(arguments.transport.interface, &arguments.transport.local_ip))
+    {
+        fail("cannot read the IPv4 address of %s: %s", arguments.transport.interface, strerror(errno));
+    }
     return arguments;
 }
 
@@ -424,14 +361,20 @@ int main(int argc, char** argv)
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct arguments arguments = parse_arguments(argc, argv);
 
-    const struct sigaction action = { .sa_handler = stop };
-    sigaction(SIGINT, &action, NULL);
-    sigaction(SIGTERM, &action, NULL);
+    stop_on_signals();
 
     struct transport* transport = arguments.xdp ? xsk_open(&arguments.transport) : udp_open(&arguments.transport);
     if (!transport)
     {
         fail("%s", xsk_error());
+    }
+    if (arguments.xdp)
+    {
+        printf("xsk: %s\n", xsk_description(transport));
+        if (arguments.ping && arguments.size > xsk_max_payload(transport))
+        {
+            fail("--size is at most %zu with this interface's MTU", xsk_max_payload(transport));
+        }
     }
     if (arguments.ping)
     {

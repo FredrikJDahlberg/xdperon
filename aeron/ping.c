@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Round trips between two Aeron clients at a fixed rate. Aeron's own cping sends one message at a time; here a ping is
 // timed from when it was due, so a stall counts against every ping due during it. Prints what xdperon-ping prints.
-#include <errno.h>
 #include <sched.h>
-#include <signal.h>
-#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include "aeronc.h"
 
 #include "../src/histogram.h"
+#include "../src/tool.h"
+
+const char tool_name[] = "aeron-ping";
 
 enum
 {
@@ -42,32 +40,6 @@ struct state
 };
 
 static struct state state;
-static volatile sig_atomic_t running = 1;
-
-__attribute__((noreturn, format(printf, 1, 2))) static void fail(const char* format, ...)
-{
-    va_list arguments;
-    va_start(arguments, format);
-    fputs("aeron-ping: ", stderr);
-    vfprintf(stderr, format, arguments);
-    fputc('\n', stderr);
-    va_end(arguments);
-    exit(1);
-}
-
-static void stop(int signal)
-{
-    (void)signal;
-    running = 0;
-}
-
-static uint64_t now_ns(void)
-{
-    struct timespec time;
-    clock_gettime(CLOCK_MONOTONIC, &time);
-    return (uint64_t)time.tv_sec * 1000000000ull + (uint64_t)time.tv_nsec;
-}
-
 static void on_ping(void* context, const uint8_t* buffer, size_t length, aeron_header_t* header)
 {
     (void)context;
@@ -102,8 +74,8 @@ static void on_pong(void* context, const uint8_t* buffer, size_t length, aeron_h
 static void run_ping(aeron_subscription_t* pongs, uint64_t rate, uint64_t warmup, uint64_t seconds, size_t size)
 {
     const uint64_t give_up = now_ns() + CONNECT_NS;
-    while (running && !(aeron_subscription_is_connected(pongs) &&
-                        aeron_exclusive_publication_is_connected(state.publication)))
+    while (running &&
+           !(aeron_subscription_is_connected(pongs) && aeron_exclusive_publication_is_connected(state.publication)))
     {
         if (now_ns() > give_up)
         {
@@ -149,24 +121,7 @@ static void run_ping(aeron_subscription_t* pongs, uint64_t rate, uint64_t warmup
            (unsigned long long)message.sequence, (unsigned long long)(rate * (warmup + seconds)),
            (long long)(message.sequence - state.received), (unsigned long long)state.out_of_order,
            (unsigned long long)back_pressured);
-    printf("latency us: p50 %.1f  p99 %.1f  p99.9 %.1f  max %.1f  (%llu round trips)\n",
-           (double)histogram_percentile(&state.latency, 50) / 1000,
-           (double)histogram_percentile(&state.latency, 99) / 1000,
-           (double)histogram_percentile(&state.latency, 99.9) / 1000, (double)state.latency.max / 1000,
-           (unsigned long long)state.latency.count);
-}
-
-static uint64_t number(const char* text, uint64_t least, uint64_t most)
-{
-    char* end;
-    errno = 0;
-    const uint64_t value = strtoull(text, &end, 10);
-    if (errno || end == text || *end || value < least || value > most)
-    {
-        fail("expected a number from %llu to %llu, not '%s'", (unsigned long long)least, (unsigned long long)most,
-             text);
-    }
-    return value;
+    print_latency(&state.latency);
 }
 
 int main(int count, char** arguments)
@@ -180,13 +135,11 @@ int main(int count, char** arguments)
               stderr);
         return 2;
     }
-    const uint64_t rate = ping ? number(arguments[4], 1, 100000000) : 0;
-    const uint64_t warmup = ping ? number(arguments[5], 0, 3600) : 0;
-    const uint64_t seconds = ping ? number(arguments[6], 1, 3600) : 0;
-    const size_t size = ping ? number(arguments[7], sizeof(struct message), MOST_BYTES) : 0;
-    const struct sigaction action = { .sa_handler = stop };
-    sigaction(SIGINT, &action, NULL);
-    sigaction(SIGTERM, &action, NULL);
+    const uint64_t rate = ping ? parse_number("<rate>", arguments[4], 1, 100000000) : 0;
+    const uint64_t warmup = ping ? parse_number("<warm-up s>", arguments[5], 0, 3600) : 0;
+    const uint64_t seconds = ping ? parse_number("<seconds>", arguments[6], 1, 3600) : 0;
+    const size_t size = ping ? parse_number("<bytes>", arguments[7], sizeof(struct message), MOST_BYTES) : 0;
+    stop_on_signals();
 
     aeron_context_t* context;
     aeron_t* aeron;

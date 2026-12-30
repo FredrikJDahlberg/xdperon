@@ -123,4 +123,11 @@ ip netns exec xdperon-c timeout -s INT 2 "${PING}" pong --interface veth-g --tra
     >"${OUT}/many" 2>&1 || status=$?
 ((status == 124)) || fail "one queue of 17: ${status}"
 grep -q "^xsk: veth-g queue 16," "${OUT}/many" || fail "one queue of 17"
+
+# A payload that the interface's MTU has no room for is refused at once.
+ip -n xdperon-c link set veth-g mtu 1000
+if ip netns exec xdperon-c timeout 5 "${PING}" ping --interface veth-g --transport xdp --queue 0 --peer 10.97.0.2 \
+    --size 973 >"${OUT}/large" 2>&1 || ! grep -q "at most 972" "${OUT}/large"; then
+    fail "a payload larger than the MTU was not refused"
+fi
 echo "namespace tests passed"

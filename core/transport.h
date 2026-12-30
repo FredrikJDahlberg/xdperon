@@ -10,8 +10,6 @@
 
 #include "packet.h"
 
-#define MAX_PAYLOAD 1458 // a 1,500-byte Ethernet frame, less the headers
-
 #define ALL_QUEUES (-1)   // receives on every queue of the interface, and sends on the first
 #define XSK_MAX_QUEUES 16 // for ALL_QUEUES: each adds 8 MB and a little to every poll
 
@@ -50,14 +48,18 @@ struct transport
 struct transport* xsk_open(const struct transport_options* options);
 const char* xsk_error(void);
 
+// What was opened: the interface, its queues, and whether it is zero-copy.
+const char* xsk_description(const struct transport* self);
+
+// The longest payload that can be sent: what fits the MTU that the interface had when the transport was opened.
+size_t xsk_max_payload(const struct transport* self);
+
 // One AF_XDP socket serves many ports of its local address. These two may be called from any thread.
 bool xsk_add_port(struct transport* self, uint16_t port);
 void xsk_remove_port(struct transport* self, uint16_t port);
 
-#define XSK_MAX_PAYLOAD (4096 - PACKET_HEADER_LENGTH) // of a send buffer; the interface's MTU may allow less
-
 // Like send, but from a port of choice, and nothing need leave before xsk_flush. Both also return false, always, for a
-// payload longer than XSK_MAX_PAYLOAD.
+// payload longer than xsk_max_payload.
 bool xsk_queue(struct transport* self, uint16_t from_port, const struct packet_address* to, const uint8_t* payload,
                size_t length);
 void xsk_flush(struct transport* self);
@@ -77,6 +79,9 @@ struct xsk_counts
     uint64_t interface_dropped;
 };
 void xsk_count(struct transport* self, struct xsk_counts* counts);
+
+// Reads the interface's IPv4 address, in network byte order. Returns false, with errno set, when it has none.
+bool find_interface_ip(const char* interface, uint32_t* ip);
 
 // Fills in the MAC address of an IPv4 neighbour on the interface, asking for it if need be.
 bool resolve_mac(const char* interface, struct packet_address* peer);

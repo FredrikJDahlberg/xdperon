@@ -144,7 +144,8 @@ static void many_bursts(struct side* sender, struct side* receiver)
 // The buffers are counted afterwards, by fill().
 static void too_long(struct side* sender, const struct side* receiver)
 {
-    static const uint8_t payload[XSK_MAX_PAYLOAD + 1];
+    static const uint8_t payload[MOST_BYTES + 1];
+    CHECK(xsk_max_payload(sender->transport) == MOST_BYTES, "%zu", xsk_max_payload(sender->transport));
     CHECK(!xsk_queue(sender->transport, sender->address.port, &receiver->address, payload, sizeof(payload)), "queued");
     CHECK(!sender->transport->send(sender->transport, &receiver->address, payload, sizeof(payload)), "sent");
 }
@@ -185,6 +186,7 @@ static void open_side(struct side* side, const char* interface, const char* ip, 
                                                             .queue = queue,
                                                             .generic_xdp = generic });
     CHECK(side->transport, "%s: %s", interface, xsk_error());
+    printf("xsk: %s\n", xsk_description(side->transport));
 }
 
 static void check_counts(const struct side* side, uint64_t full)
