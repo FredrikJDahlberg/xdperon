@@ -170,8 +170,8 @@ terminate themselves after 45 minutes; the free network and key around them stay
 settings.
 
 With `AERON` set, `aeron` measures Aeron over each transport, and `contents` compares every byte of its messages in both
-directions and checks the counters. `BASE` names an older commit to measure beside the present code. A comparison of the
-two with UDP:
+directions and checks the counters. `limit` raises the rate in small steps until Aeron falls behind. `BASE` names an
+older commit to measure beside the present code. A comparison of the two with UDP:
 
 ```sh
 export AZ=eu-north-1a BASE=11854b0 AERON="1.54.4 ae882895af221bb397874f70c426fd7d73977399"

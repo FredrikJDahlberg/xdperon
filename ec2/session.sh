@@ -5,6 +5,7 @@
 #   ec2/session.sh up       a network and two instances, set up and built
 #   ec2/session.sh run      the comparison; can be repeated
 #   ec2/session.sh aeron    Aeron over each transport: round trips at each rate, then one stream as fast as it goes
+#   ec2/session.sh limit    climbs from a rate in small steps until Aeron falls behind, for each of LIMITS
 #   ec2/session.sh contents compares every byte of Aeron's messages over AF_XDP, both ways; checks the counters
 #   ec2/session.sh down     removes what `up` created, but for its placement group, which is free
 #
@@ -15,6 +16,7 @@
 #   ALLOW_COPY=1       run even where the driver has no zero-copy
 #   AERON="1.54.4 ae882895af221bb397874f70c426fd7d73977399"   a release and commit of Aeron to build at `up`
 #   AERON_CONFIGS="aeron-udp aeron-read aeron-dedicated aeron-dedicated-read aeron-xdp"  STREAM=20000000 (0 for none)
+#   LIMITS="aeron-xdp:4000000:100000 aeron-udp:800000:40000"   configuration, first rate, step   CLIMBS=3
 #   BASE=<commit>      builds that version of the transport too, at `up`, for the configuration aeron-xdp-base
 set -euo pipefail
 
@@ -29,6 +31,8 @@ SECONDS_EACH="${SECONDS_EACH:-10}"
 CONFIGS="${CONFIGS:-udp udp-tuned udp-poll xdp xdp-poll}"
 AERON_CONFIGS="${AERON_CONFIGS:-aeron-udp aeron-read aeron-dedicated aeron-dedicated-read aeron-xdp}"
 STREAM="${STREAM:-20000000}"
+LIMITS="${LIMITS:-aeron-xdp:4000000:100000 aeron-udp:800000:40000}"
+CLIMBS="${CLIMBS:-3}"
 CONTENTS="${CONTENTS:-20000000}"
 
 NAME=xdperon
@@ -282,6 +286,37 @@ aeron() {
     echo "results: ${file}"
 }
 
+# held: whether the last run in the file sent and got back everything, with a p99 below 1 ms. One that falls behind has
+# a queue of many milliseconds.
+held() { # held <file>
+    awk '/^== / { sent = 0; quick = 0 }
+        /^ping: sent/ { sub(",", "", $5); sub(",", "", $7); sent = $3 == $5 && $7 == 0 }
+        /^latency us:/ { quick = $6 < 1000 }
+        END { exit !(sent && quick) }' "$1"
+}
+
+limit() {
+    load_state
+    local file climb each config rate step best steps
+    file="${WORK}/limit-$(date -u +%Y%m%dT%H%M%SZ).txt"
+    echo "# ${TYPE} ${AZ} ${VERSIONS:-}" >"${file}"
+    for climb in $(seq "${CLIMBS}"); do
+        for each in ${LIMITS}; do
+            IFS=: read -r config rate step <<<"${each}"
+            best=none
+            for ((steps = 0; steps < 20; ++steps)); do
+                aeron_one "${config}" "${rate}" "${file}" || die "${config} failed: see ${file} and ${file}.drivers"
+                echo "  ${config} ${rate}: $(grep '^latency' "${file}" | tail -1)"
+                held "${file}" || break
+                best="${rate}"
+                rate=$((rate + step))
+            done
+            echo "${climb}/${CLIMBS} ${config} held ${best}" | tee -a "${file}"
+        done
+    done
+    echo "results: ${file}"
+}
+
 # content_one <from> <to> <to's address> <name> <first port> <first stream> <rounds> <messages> <most bytes>
 content_one() {
     local from="$1" to="$2" name="$4" status=0
@@ -352,6 +387,6 @@ down() {
 }
 
 case "${1:-}" in
-    plan | up | run | aeron | contents | down) "$1" ;;
-    *) sed -n '2,20s/^# \{0,1\}//p' "$0" && exit 2 ;;
+    plan | up | run | aeron | limit | contents | down) "$1" ;;
+    *) sed -n '2,22s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac
