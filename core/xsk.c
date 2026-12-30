@@ -192,6 +192,10 @@ bool xsk_queue(struct transport* base, uint16_t from_port, const struct packet_a
                size_t length)
 {
     struct xsk_transport* self = (struct xsk_transport*)base;
+    if (length > XSK_MAX_PAYLOAD)
+    {
+        return false;
+    }
     uint32_t index;
     if (self->free_count == 0 || xsk_ring_prod__reserve(&self->tx, 1, &index) != 1)
     {
@@ -376,6 +380,8 @@ static bool enable_busy_poll(const struct xsk_transport* self, int microseconds)
     }
     return true;
 }
+
+_Static_assert(XSK_MAX_PAYLOAD + PACKET_HEADER_LENGTH == FRAME_SIZE, "a payload and its headers fill a frame");
 
 // Registers the UMEM, stocks the fill ring and binds the socket. Returns a negative errno, with nothing left open.
 static int bind_queue(struct xsk_transport* self, const struct transport_options* options)

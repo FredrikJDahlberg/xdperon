@@ -109,8 +109,8 @@ cc -I core program.c build/libxdperon.a -lxdp -lbpf
 - **One thread polls and sends.** Only adding and removing ports is safe from others.
 - **One socket for each interface**, on one queue, as each attaches its own XDP program.
 - **The caller finds MAC addresses**, with `resolve_mac` or by learning them from what arrives, as `core/peers.h` does.
-- **The caller keeps payloads within the interface's MTU**, less 28 bytes, and within 3,400 bytes: sending does not
-  check.
+- **The caller keeps payloads within the interface's MTU**, less 28 bytes: sending checks only that they fit a buffer,
+  `XSK_MAX_PAYLOAD`.
 - **It does not reserve ports.** The kernel may give the same one to another program.
 
 ## With Aeron

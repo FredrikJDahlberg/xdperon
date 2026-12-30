@@ -51,7 +51,10 @@ const char* xsk_error(void);
 bool xsk_add_port(struct transport* self, uint16_t port);
 void xsk_remove_port(struct transport* self, uint16_t port);
 
-// Like send, but from a port of choice, and nothing need leave before xsk_flush.
+#define XSK_MAX_PAYLOAD (4096 - PACKET_HEADER_LENGTH) // of a send buffer; the interface's MTU may allow less
+
+// Like send, but from a port of choice, and nothing need leave before xsk_flush. Both also return false, always, for a
+// payload longer than XSK_MAX_PAYLOAD.
 bool xsk_queue(struct transport* self, uint16_t from_port, const struct packet_address* to, const uint8_t* payload,
                size_t length);
 void xsk_flush(struct transport* self);
