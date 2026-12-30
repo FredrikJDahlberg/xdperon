@@ -167,7 +167,22 @@ jar built, and up to 5 GB in `/dev/shm`.
 `ec2/session.sh` does all of this section: `plan` checks the account and creates nothing, `up` launches two instances in
 a network of their own, `run` makes the comparison and prints a summary, and `down` removes everything. The instances
 terminate themselves after 45 minutes; the free network and key around them stay until `down`. Its header lists the
-settings. By hand:
+settings.
+
+With `AERON` set, `aeron` measures Aeron over each transport, and `contents` compares every byte of its messages in both
+directions and checks the counters. `BASE` names an older commit to measure beside the present code. A comparison of the
+two with UDP:
+
+```sh
+export AZ=eu-north-1a BASE=11854b0 AERON="1.54.4 ae882895af221bb397874f70c426fd7d73977399"
+export ENA_DRIVER="ena_linux_3.0.0 443c002ee8f2e195457414026880806d6a91a788"
+export AERON_CONFIGS="aeron-udp aeron-xdp-base aeron-xdp" REPEATS=15
+ec2/session.sh plan
+ec2/session.sh up && ec2/session.sh contents && ec2/session.sh aeron
+ec2/session.sh down
+```
+
+By hand:
 
 Attaching an XDP program, and the settings below, can interrupt the interface for a moment, and ssh with it. A second
 interface for the test avoids that; give it a subnet of its own, or Linux may send its datagrams through the first.

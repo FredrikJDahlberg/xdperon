@@ -6,12 +6,15 @@
 #   host.sh ping|pong <config> [xdperon-ping options]
 #   host.sh stop                      ends pong and prints its output
 #   host.sh describe                  what the results depend on
-#   host.sh aeron-setup <tag> <commit>             builds that release of Aeron, and the transport for it
+#   host.sh aeron-setup <tag> <commit>             builds that release of Aeron
+#   host.sh transport                              builds the transport for it, and the one in base/ if there is one
 #   host.sh aeron-driver <config>                  a media driver of its own for each run
 #   host.sh aeron-pong <this address> <ping's address>
 #   host.sh aeron-subscribe <this address>
 #   host.sh aeron-ping <pong's address> <this address> <rate> <seconds> <bytes>
 #   host.sh aeron-publish <pong's address> <messages> <bytes>
+#   host.sh aeron-content send|check <arguments of test/content.c>
+#   host.sh aeron-counters-check                   prints xdperon's counters; fails if they tell of trouble
 #   host.sh aeron-stop                             ends all of Aeron and prints the driver's output
 set -euo pipefail
 
@@ -73,7 +76,8 @@ configure() {
     adaptive="$(awk '/^Adaptive RX:/ {print $3}' /run/xdperon-coalescing)"
     case "$1" in
         udp) ;;
-        udp-tuned | udp-poll | xdp | xdp-poll | xdp-copy | aeron-udp | aeron-dedicated | aeron-xdp)
+        udp-tuned | udp-poll | xdp | xdp-poll | xdp-copy | aeron-udp | aeron-dedicated | aeron-xdp | \
+            aeron-xdp-base)
             usecs_rx=0 usecs_tx=0 adaptive=off
             ;;
         udp-read | aeron-read | aeron-dedicated-read)
@@ -179,18 +183,23 @@ aeron-setup() {
         -DAERON_UNIT_TESTS=OFF -DAERON_SYSTEM_TESTS=OFF -DBUILD_AERON_ARCHIVE_API=OFF -DAERON_BUILD_DOCUMENTATION=OFF
     /opt/cmake/bin/cmake --build "${AERON}/build" -j "$(nproc)" \
         --target aeronmd AeronStat streaming_publisher rate_subscriber
-    make aeron build/aeron-ping AERON="${AERON}"
+}
+
+transport() {
+    make aeron build/aeron-ping build/content AERON="${AERON}"
+    [[ ! -d base ]] || make -C base aeron AERON="${AERON}"
 }
 
 # Every configuration has a window for full rate and threads that never sleep, each on a core of its own.
 aeron-driver() {
-    local config="$1" mode=SHARED_NETWORK thread name core
+    local config="$1" mode=SHARED_NETWORK thread name core tree="${PWD}"
     configure "${config}"
     local settings=()
     case "${config}" in
         aeron-dedicated*) mode=DEDICATED ;;
-        aeron-xdp)
-            settings=("AERON_DRIVER_DYNAMIC_LIBRARIES=${PWD}/build/libxdperon_aeron.so"
+        aeron-xdp | aeron-xdp-base)
+            [[ "${config}" == aeron-xdp ]] || tree="${PWD}/base"
+            settings=("AERON_DRIVER_DYNAMIC_LIBRARIES=${tree}/build/libxdperon_aeron.so"
                 AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_MEDIA=xdperon_transport "XDPERON_INTERFACE=${INTERFACE}"
                 "XDPERON_COPY=${XDPERON_COPY:-off}" XDPERON_REPORT=1)
             ;;
@@ -257,10 +266,36 @@ aeron-publish() {
     aeron_counters
 }
 
+aeron-content() {
+    timeout 90 taskset -c "${AERON_CLIENT_CORE},$((AERON_CLIENT_CORE + 1))" build/content "$@"
+}
+
+# On a sound network nearly everything goes by AF_XDP, and nothing is damaged or on another queue.
+aeron-counters-check() {
+    sleep 1.5 # some are brought up to date each second
+    "${AERON}/build/binaries/AeronStat" -d "${AERON_DIR}" -w false | awk -F ' - ' '
+        $2 ~ /^xdperon: / {
+            sub(/.*:/, "", $1); gsub(/[^0-9]/, "", $1); count[$2] = $1 + 0; ++shown
+            printf "  %14d  %s\n", $1, $2
+        }
+        END {
+            split("sent received", ways, " ")
+            for (i in ways) {
+                fast = count["xdperon: datagrams " ways[i] " by AF_XDP"]
+                slow = count["xdperon: datagrams " ways[i] " by the kernel"]
+                if (fast < 1000 || slow > fast / 100) { print "  too few " ways[i] " by AF_XDP"; bad = 1 }
+            }
+            if (count["xdperon: datagrams dropped, with a wrong checksum"]) { print "  damaged datagrams"; bad = 1 }
+            if (count["xdperon: datagrams on another queue, left to the kernel"]) { print "  another queue"; bad = 1 }
+            if (shown != 9) { print "  " shown + 0 " counters, not 9"; bad = 1 }
+            exit bad
+        }'
+}
+
 # The driver's counters that explain a slow run.
 aeron_counters() {
     { timeout 1 "${AERON}/build/binaries/AeronStat" -d "${AERON_DIR}" || true; } |
-        grep -E ' - (Errors|NAK|Retransmit|Short sends|Bytes sent|Loss)' | sort -u | sed 's/^/counter:/' || true
+        grep -E ' - (Errors|NAK|Retransmit|Short sends|Bytes sent|Loss|xdperon)' | sort -u | sed 's/^/counter:/' || true
 }
 
 aeron-stop() {
@@ -277,9 +312,10 @@ aeron-stop() {
 command="$1"
 shift
 case "${command}" in
-    aeron-setup | aeron-driver | aeron-pong | aeron-ping | aeron-subscribe | aeron-publish | aeron-stop)
+    aeron-setup | aeron-driver | aeron-pong | aeron-ping | aeron-subscribe | aeron-publish | aeron-content | \
+        aeron-counters-check | aeron-stop)
         "${command}" "$@"
         ;;
-    driver | setup | ping | pong | stop | describe) "${command}" "$@" ;;
+    driver | setup | transport | ping | pong | stop | describe) "${command}" "$@" ;;
     *) echo "unknown command ${command}" >&2 && exit 2 ;;
 esac

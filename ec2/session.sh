@@ -5,6 +5,7 @@
 #   ec2/session.sh up       a network and two instances, set up and built
 #   ec2/session.sh run      the comparison; can be repeated
 #   ec2/session.sh aeron    Aeron over each transport: round trips at each rate, then one stream as fast as it goes
+#   ec2/session.sh contents compares every byte of Aeron's messages over AF_XDP, both ways; checks the counters
 #   ec2/session.sh down     removes what `up` created, but for its placement group, which is free
 #
 #   TYPE=c6in.8xlarge  CORES=16  AZ=us-east-1a  MINUTES=45 (the instances terminate themselves after this)
@@ -14,12 +15,13 @@
 #   ALLOW_COPY=1       run even where the driver has no zero-copy
 #   AERON="1.54.4 ae882895af221bb397874f70c426fd7d73977399"   a release and commit of Aeron to build at `up`
 #   AERON_CONFIGS="aeron-udp aeron-read aeron-dedicated aeron-dedicated-read aeron-xdp"  STREAM=20000000 (0 for none)
+#   BASE=<commit>      builds that version of the transport too, at `up`, for the configuration aeron-xdp-base
 set -euo pipefail
 
-export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1 AWS_PAGER=
 TYPE="${TYPE:-c6in.8xlarge}"
 CORES="${CORES:-16}"
 AZ="${AZ:-us-east-1a}"
+export AWS_REGION="${AZ%?}" AWS_DEFAULT_REGION="${AZ%?}" AWS_PAGER=
 MINUTES="${MINUTES:-45}"
 RATES="${RATES:-100000}"
 REPEATS="${REPEATS:-5}"
@@ -27,6 +29,7 @@ SECONDS_EACH="${SECONDS_EACH:-10}"
 CONFIGS="${CONFIGS:-udp udp-tuned udp-poll xdp xdp-poll}"
 AERON_CONFIGS="${AERON_CONFIGS:-aeron-udp aeron-read aeron-dedicated aeron-dedicated-read aeron-xdp}"
 STREAM="${STREAM:-20000000}"
+CONTENTS="${CONTENTS:-20000000}"
 
 NAME=xdperon
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -37,6 +40,14 @@ AMI_PARAMETER=/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hv
 die() {
     echo "session.sh: $*" >&2
     exit 1
+}
+
+# What is being measured, for the results.
+versions() {
+    local changes='' base=''
+    [[ -z "$(git -C "${ROOT}" status --porcelain)" ]] || changes=" with changes"
+    [[ -z "${BASE:-}" ]] || base=", base $(git -C "${ROOT}" rev-parse --short "${BASE}^{commit}")"
+    echo "$(git -C "${ROOT}" rev-parse --short HEAD)${changes}${base}"
 }
 
 tags() {
@@ -83,11 +94,14 @@ plan() {
         --filters "Name=instance-type,Values=${TYPE}" "Name=location,Values=${AZ}" \
         --query 'length(InstanceTypeOfferings)' --output text) (1 is yes)"
     echo "image: $(aws ssm get-parameter --name "${AMI_PARAMETER}" --query Parameter.Value --output text)"
+    echo "would build: $(versions)"
     echo "would launch: 2 x ${TYPE} in ${AZ}, terminating themselves after ${MINUTES} minutes"
 }
 
 up() {
     [[ ! -s "${STATE}" ]] || die "a session exists already: run down first (${STATE})"
+    [[ -z "${BASE:-}" ]] || git -C "${ROOT}" rev-parse --quiet --verify "${BASE}^{commit}" >/dev/null ||
+        die "no commit ${BASE}"
     mkdir -p "${WORK}"
     rm -f "${WORK}/key" "${WORK}/known_hosts"
     local ami my_ip
@@ -125,6 +139,7 @@ up() {
         --security-group-ids "${GROUP}" --associate-public-ip-address \
         --placement "GroupName=${NAME},AvailabilityZone=${AZ}" --user-data "file://${WORK}/user-data" \
         --query 'Instances[].InstanceId' --output text)"
+    remember VERSIONS "'$(versions)'"
     remember PING_ID "$(echo "${ids}" | awk '{print $1}')"
     remember PONG_ID "$(echo "${ids}" | awk '{print $2}')"
     # shellcheck disable=SC2153 # set by remember
@@ -136,9 +151,11 @@ up() {
 
     set_up "${PING_HOST}" >"${WORK}/setup-ping.log" 2>&1 &
     local first=$!
-    set_up "${PONG_HOST}" >"${WORK}/setup-pong.log" 2>&1 ||
-        die "set-up failed: ${WORK}/setup-pong.log"
-    wait "${first}" || die "set-up failed: ${WORK}/setup-ping.log"
+    set_up "${PONG_HOST}" >"${WORK}/setup-pong.log" 2>&1 & # not "set_up || die", which would go on after an error
+    local second=$! failed=
+    wait "${first}" || failed="${WORK}/setup-ping.log"
+    wait "${second}" || failed="${failed} ${WORK}/setup-pong.log"
+    [[ -z "${failed}" ]] || die "set-up failed: ${failed}"
     echo "ready: ${PING_HOST} and ${PONG_HOST}"
 }
 
@@ -170,7 +187,11 @@ set_up() { # set_up <public address>
             die "$1 still runs the kernel's ENA driver"
     fi
     on "$1" "sudo xdperon/ec2/host.sh setup"
-    [[ -z "${AERON:-}" ]] || on "$1" "sudo xdperon/ec2/host.sh aeron-setup ${AERON}"
+    [[ -n "${AERON:-}" ]] || return 0
+    [[ -z "${BASE:-}" ]] || git -C "${ROOT}" archive "${BASE}" |
+        on "$1" 'mkdir -p xdperon/base && tar -C xdperon/base -xf -'
+    on "$1" "sudo xdperon/ec2/host.sh aeron-setup ${AERON}"
+    on "$1" "sudo xdperon/ec2/host.sh transport"
 }
 
 # run_one <config> <rate> <file> [more options]: one measurement, appended to the file.
@@ -242,13 +263,15 @@ aeron_one() { # aeron_one <config> <rate, or "stream"> <file>
 
 aeron() {
     load_state
-    local file repeat rate config rates="${RATES}"
+    local file repeat rate config configs rates="${RATES}"
     file="${WORK}/aeron-$(date -u +%Y%m%dT%H%M%SZ).txt"
-    echo "# ${TYPE} ${AZ}" >"${file}"
+    echo "# ${TYPE} ${AZ} ${VERSIONS:-}" >"${file}"
     [[ "${STREAM}" == 0 ]] || rates="${rates} stream"
     for repeat in $(seq "${REPEATS}"); do
+        configs="${AERON_CONFIGS}" # and every second time backwards, so that none always follows the same one
+        ((repeat % 2)) || configs="$(tr ' ' '\n' <<<"${configs}" | sed '1!G;h;$!d')"
         for rate in ${rates}; do
-            for config in ${AERON_CONFIGS}; do
+            for config in ${configs}; do
                 aeron_one "${config}" "${rate}" "${file}" || die "${config} failed: see ${file} and ${file}.drivers"
                 echo "${repeat}/${REPEATS} ${rate} ${config}: $(grep -E '^(latency|Total)' "${file}" | tail -1)"
             done
@@ -256,6 +279,44 @@ aeron() {
     done
     echo
     "${ROOT}/ec2/summary.py" "${file}"
+    echo "results: ${file}"
+}
+
+# content_one <from> <to> <to's address> <name> <first port> <first stream> <rounds> <messages> <most bytes>
+content_one() {
+    local from="$1" to="$2" name="$4" status=0
+    local arguments="$3 $5 $6 $7 $8 $9"
+    on "${to}" "sudo xdperon/ec2/host.sh aeron-content check ${arguments}" >"${WORK}/checker" 2>&1 &
+    local checker=$!
+    on "${from}" "sudo xdperon/ec2/host.sh aeron-content send ${arguments}" >"${WORK}/sender" 2>&1 || status=1
+    wait "${checker}" || status=1
+    cat "${WORK}/sender" "${WORK}/checker" >>"${file}"
+    ((status == 0)) || {
+        both aeron-stop >>"${file}" 2>&1 || true
+        die "contents, ${name}: failed, see ${file}"
+    }
+    echo "contents, ${name}: $(tail -n 1 "${WORK}/checker")"
+}
+
+contents() {
+    load_state
+    local file host
+    file="${WORK}/contents-$(date -u +%Y%m%dT%H%M%SZ).txt"
+    echo "# ${TYPE} ${AZ} ${VERSIONS:-}" >"${file}"
+    both "aeron-driver aeron-xdp" >>"${file}" 2>&1 || die "no driver: see ${file}"
+    #            from            to              its address  name            port stream rounds messages bytes
+    content_one "${PING_HOST}" "${PONG_HOST}" "${PONG_IP}" "small there" 20130 3000 1 "${CONTENTS}" 100
+    content_one "${PONG_HOST}" "${PING_HOST}" "${PING_IP}" "small back" 20130 3000 1 "${CONTENTS}" 100
+    content_one "${PING_HOST}" "${PONG_HOST}" "${PONG_IP}" "large there" 20130 4000 1 "$((CONTENTS / 10))" 5000
+    content_one "${PONG_HOST}" "${PING_HOST}" "${PING_IP}" "large back" 20130 4000 1 "$((CONTENTS / 10))" 5000
+    content_one "${PING_HOST}" "${PONG_HOST}" "${PONG_IP}" "many channels" 20140 5000 100 200 5000
+    local failed=
+    for host in "${PING_HOST}" "${PONG_HOST}"; do
+        echo "counters of ${host}:"
+        on "${host}" "sudo xdperon/ec2/host.sh aeron-counters-check" 2>&1 | tee -a "${file}" || failed=1
+    done
+    both aeron-stop >>"${file}" 2>&1 || true
+    [[ -z "${failed}" ]] || die "the counters are not as they should be: ${file}"
     echo "results: ${file}"
 }
 
@@ -291,6 +352,6 @@ down() {
 }
 
 case "${1:-}" in
-    plan | up | run | aeron | down) "$1" ;;
-    *) sed -n '2,18s/^# \{0,1\}//p' "$0" && exit 2 ;;
+    plan | up | run | aeron | contents | down) "$1" ;;
+    *) sed -n '2,20s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac
