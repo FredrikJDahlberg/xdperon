@@ -1,4 +1,4 @@
-# xdperon
+<img src="doc/branding/xdperon-logo.svg" alt="xdperon, AF_XDP for low-latency UDP" width="480">
 
 xdperon sends and receives UDP datagrams on Linux with less delay than an ordinary socket. It uses AF_XDP, which passes
 them between a program and the network card without most of the kernel's network stack. A small
