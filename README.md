@@ -16,7 +16,7 @@ Measured on EC2 on 29 December 2026, between c6in.8xlarge in one placement group
 driver 3.0.0 with zero-copy, and no interrupt delay. UDP is at its best settings, with busy polling where that helped.
 Latencies are p50 / p99 in µs. No message was lost at a rate shown. How it was measured, and everything else that was
 tried, is in [`doc/measurements.md`](doc/measurements.md). xdperon did not verify the checksums of what it received
-then, as it does now.
+then, as it does now; a comparison on 30 December found no cost.
 
 **Aeron**, a round trip between two clients on two hosts:
 
@@ -26,7 +26,7 @@ then, as it does now.
 | 100k | 24 / 33 | **19 / 29** |
 | 400k | 29 / 42 | **22 / 32** |
 | 800k | 48 / 106 | **24 / 36** |
-| Highest rate held | 800k | **4M** |
+| Highest rate held, on 30 December | 1.0M | **5.4M** |
 
 **A three-member Aeron Cluster**, [seqeron](https://github.com/FredrikJDahlberg/seqeron), from when a message was due to
 be sent until the client on the leader's host had it back, replicated:

@@ -1,7 +1,8 @@
 # Measurements
 
-All that was measured, for the results in the [readme](../README.md#results). It was before xdperon verified the
-checksums of what it receives, which adds to the AF_XDP figures; how much has not been measured on these hosts.
+All that was measured, for the results in the [readme](../README.md#results). The figures of 29 December 2026 are from
+before xdperon verified the checksums of what it receives. [30 December](#aeron-with-checksums-verified) compares the
+two: it costs nothing that could be measured.
 
 ## `xdperon-ping`
 
@@ -71,6 +72,52 @@ of five 6 s runs, or two 3 s runs from 400k.
   receiver window, 2 MB: small datagrams take several times their length. With 16 MB, which the UDP figures from 800k
   are with, nearly nothing changed: a queue of 5 to 12 ms stood instead.
 - One stream one way, as fast as it goes: 6.0M messages a second, against 5.1M for the best UDP. Medians of three.
+
+## Aeron, with checksums verified
+
+30 December 2026, two c6in.8xlarge in one placement group in eu-north-1a: kernel 7.0.0-1021-aws, Amazon's `ena` driver
+3.0.0 with zero-copy, no interrupt delay, one queue, 100-byte messages, the driver's sender and receiver on one thread.
+*Before* is xdperon at `11854b0`; *now* is `efbbe62`, which verifies checksums and has the counters. UDP is without
+`net.core.busy_read`, so not at its best: that had 24 µs where this has 31.5, on other hosts. Compare only within this
+section.
+
+**Round trips at 100k messages a second**, in µs, and one stream one way as fast as it goes. Medians of 15 rounds of
+10 s, the three taking turns and in reverse order every second round, with the range. No message was lost.
+
+| | p50 | p99 | p99.9 | One stream, messages a second |
+| --- | --- | --- | --- | --- |
+| UDP | 31.5 (31.3–33.6) | 46.6 (44.3–80.7) | 113.9 (60.5–179.1) | 5.32M (5.26–5.38) |
+| AF_XDP, before | 19.0 (18.7–20.0) | 30.4 (28.2–33.4) | 77.4 (43.6–114.2) | 5.99M (5.97–5.99) |
+| AF_XDP, now | 18.9 (18.7–19.6) | 28.9 (26.7–35.7) | 64.1 (35.3–113.0) | 5.98M (5.97–6.00) |
+
+**The highest rate held**, each way. The rate rose in steps of 100k from 4M, or of 40k from 800k for UDP, 3 s each,
+until Aeron fell behind: a message not sent or lost, or a p99 of 1 ms or more. Three climbs each, taking turns.
+
+| | Held | p50 / p99 there, µs |
+| --- | --- | --- |
+| UDP | 1.0M, 1.0M, 0.96M | 82 / 211 at 0.96M |
+| AF_XDP, before | 4.8M, 4.7M, 4.7M | 70 / 162 at 4.7M |
+| AF_XDP, now | 5.4M, 5.4M, 5.4M | 86 / 204 |
+
+Why it now holds more than before is not known: it does more for each datagram. On the way there, medians of the three
+climbs, p50 / p99 in µs:
+
+| Messages a second | Before | Now |
+| --- | --- | --- |
+| 4.0M | 43 / 82 | 37 / 56 |
+| 4.4M | 48 / 74 | 40 / 86 |
+| 4.7M | 70 / 162 | 43 / 76 |
+| 5.0M | | 50 / 94 |
+| 5.2M | | 60 / 93 |
+| 5.4M | | 86 / 204 |
+| 5.5M | | fell behind |
+
+**Contents.** Before that, every byte of 44 million messages was compared, sent both ways: 20 million of up to 100 bytes
+and 2 million of up to 5,000 each way, and 20,000 over 100 channels opened one after another. All were right and in
+order. By the counters each host received every datagram that the other sent, 5.9 million each way. All but one went by
+AF_XDP, and none was damaged, dropped or on another queue.
+
+`ec2/session.sh aeron`, `limit` and `contents` made these.
 
 ## A cluster
 
