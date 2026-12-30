@@ -1,0 +1,66 @@
+name: tests
+
+# The two hosts of a test are network namespaces on the runner, joined by a virtual link: this shows that datagrams get
+# through and that nothing is left behind, not how fast. test/cluster.sh is not run here: it needs seqeron and 5 GB of
+# shared memory.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ping:
+    name: unit tests and xdperon-ping
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: make check
+
+  aeron:
+    name: Aeron's C driver
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      AERON: ${{ github.workspace }}/aeron-source
+      AERON_TAG: 1.54.4
+      AERON_COMMIT: ae882895af221bb397874f70c426fd7d73977399
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang gcc g++ iproute2 libbpf-dev libbsd-dev libxdp-dev \
+            linux-libc-dev make uuid-dev zlib1g-dev
+
+      - name: Restore Aeron
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.AERON }}
+          key: aeron-${{ runner.os }}-${{ env.AERON_COMMIT }}-${{ hashFiles('.github/workflows/tests.yml') }}
+
+      - name: Build Aeron
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git clone -q --depth 1 --branch "${AERON_TAG}" https://github.com/aeron-io/aeron.git "${AERON}"
+          test "$(git -C "${AERON}" rev-parse HEAD)" = "${AERON_COMMIT}"
+          cmake -S "${AERON}" -B "${AERON}/build" -DCMAKE_BUILD_TYPE=Release -DAERON_TESTS=OFF \
+            -DAERON_UNIT_TESTS=OFF -DAERON_SYSTEM_TESTS=OFF -DBUILD_AERON_ARCHIVE_API=OFF \
+            -DAERON_BUILD_DOCUMENTATION=OFF
+          cmake --build "${AERON}/build" -j "$(nproc)" \
+            --target aeronmd cping cpong streaming_publisher rate_subscriber
+
+      - name: Build the transport
+        run: make aeron
+
+      - name: Run Aeron's samples over it
+        run: sudo test/aeron.sh "${AERON}/build/binaries" build/libxdperon_aeron.so
