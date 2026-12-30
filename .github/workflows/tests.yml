@@ -53,12 +53,12 @@ jobs:
             --target aeronmd AeronStat cping cpong streaming_publisher rate_subscriber
 
       - name: Build the transport, plain and with the memory checker
-        run: make aeron aeron-sanitized aeron-mismatched build/content
+        run: make aeron aeron-sanitized aeron-mismatched build/content build/kernel-channels
 
       - name: Run Aeron over it
         run: |
-          sudo MISMATCHED=build/mismatched/libxdperon_aeron.so test/aeron.sh "${AERON}/build/binaries" \
-            build/libxdperon_aeron.so build/content
+          sudo MISMATCHED=build/mismatched/libxdperon_aeron.so KERNEL_CHANNELS=build/kernel-channels \
+            test/aeron.sh "${AERON}/build/binaries" build/libxdperon_aeron.so build/content
 
       # Without the streams and the unbound sockets, which are about speed.
       - name: Run Aeron over it with the memory checker

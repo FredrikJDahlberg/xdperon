@@ -124,7 +124,16 @@ ip netns exec xdperon-c timeout -s INT 2 "${PING}" pong --interface veth-g --tra
 ((status == 124)) || fail "one queue of 17: ${status}"
 grep -q "^xsk: veth-g queue 16," "${OUT}/many" || fail "one queue of 17"
 
+# An MTU that no driver takes is named in the message. This one goes by the other end's.
+ip -n xdperon-c link set veth-g mtu 9000
+ip -n xdperon-c link set veth-h mtu 9000
+if ip netns exec xdperon-c timeout 5 "${PING}" pong --interface veth-g --transport xdp --queue 0 >"${OUT}/jumbo" 2>&1 ||
+    ! grep -q "its MTU is 9000" "${OUT}/jumbo"; then
+    fail "an MTU of 9000 was not named"
+fi
+
 # A payload that the interface's MTU has no room for is refused at once.
+ip -n xdperon-c link set veth-h mtu 1500
 ip -n xdperon-c link set veth-g mtu 1000
 if ip netns exec xdperon-c timeout 5 "${PING}" ping --interface veth-g --transport xdp --queue 0 --peer 10.97.0.2 \
     --size 973 >"${OUT}/large" 2>&1 || ! grep -q "at most 972" "${OUT}/large"; then

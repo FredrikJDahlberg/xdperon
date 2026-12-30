@@ -151,11 +151,14 @@ sudo env AERON_DRIVER_DYNAMIC_LIBRARIES=$PWD/build/libxdperon_aeron.so \
 | `XDPERON_COPY` | `auto`, `on`, or `off` to insist on zero-copy |
 | `XDPERON_BUSY_POLL_US`, `XDPERON_GENERIC_XDP=1` | As the options of `xdperon-ping` |
 | `XDPERON_REPORT=1` | Prints on closing what AF_XDP and the kernel each carried |
+| `XDPERON_COUNTER_TYPE` | The type of its counters, 7880 unless another program on the driver has that or the next |
 
 The driver's counters, which `AeronStat` shows while it runs, include xdperon's own (type 7880):
 
 | Counter, after `xdperon:` | What it tells |
 | --- | --- |
+| open channels left to the kernel | AF_XDP cannot carry these: each has a counter of its own, below |
+| channel left to the kernel: *address*, *reason* | One such channel, for as long as it is open. A multicast publication's address is one above its group's |
 | datagrams sent by AF_XDP, by the kernel | Many by the kernel: AF_XDP cannot carry them, or the peer is silent |
 | datagrams received by AF_XDP, by the kernel | The same for receiving |
 | datagrams on another queue, left to the kernel | Unset `XDPERON_QUEUE`; or the interface has got more since |
@@ -169,7 +172,8 @@ The network thread writes them. The sent and received ones are exact at any mome
 second's update costs the thread a few microseconds.
 
 - **Every channel also has its UDP socket.** It reserves the port, and carries what AF_XDP does not: other interfaces,
-  loopback, multicast, IPv6, datagrams larger than the MTU, and channels that ask for media timestamps.
+  loopback, multicast, IPv6, datagrams larger than the MTU, and channels that ask for media timestamps. Such channels
+  work all the same, only slower: see below for how a client can tell.
 - **Peers' MAC addresses are learned from what they send.** The first datagrams to a peer go through the kernel, which
   resolves the address, and so do those to a peer not heard for two seconds. This also covers gateways and a peer that
   moves to another host.
@@ -187,6 +191,37 @@ second's update costs the thread a few microseconds.
   datagrams are dropped: turn that off at the sender with `ethtool -K <interface> tx off`.
 - `AERON_SOCKET_SO_RCVBUF` still limits the receiver window, though AF_XDP does not use that buffer. The socket options
   for the type of service have no effect on what AF_XDP sends.
+
+### Which channels are left to the kernel
+
+Each channel that AF_XDP cannot carry at all has a counter of its own while it is open, with the address and the reason
+in its label. The driver prints the first hundred too. A client can list them, or ask about one address, with Aeron's
+counters API:
+
+```java
+final CountersReader counters = aeron.countersReader();
+if (counters.findByTypeIdAndRegistrationId(7880, 0) == CountersReader.NULL_COUNTER_ID)
+{
+    // Not xdperon, or it was given another XDPERON_COUNTER_TYPE: the rest would find nothing.
+}
+counters.forEach((counterId, typeId, key, label) ->
+{
+    if (typeId == 7881 && label.startsWith("xdperon: ") && counters.getCounterValue(counterId) == 1)
+    {
+        System.out.println(label); // key.getInt(0) is the port, and key.getInt(4) the reason
+    }
+});
+
+// 224.1.1.1 port 7003. IPv6 addresses do not fit, and are only in the list.
+final int id = counters.findByTypeIdAndRegistrationId(7881, 0xE0010101L << 16 | 7003);
+```
+
+`aeron/xdperon_counters.h` has the numbers and the reasons for C and C++, and makes the id of an address. Whole programs
+are `examples/KernelChannels.java` and `examples/kernel_channels.c`, which `make build/kernel-channels AERON=../aeron`
+builds. A channel whose larger datagrams alone go through the kernel is not listed: those only show in "datagrams sent
+by the kernel".
+
+### Testing it
 
 `sudo test/aeron.sh <aeron's binaries> build/libxdperon_aeron.so build/content` runs Aeron's own samples between two
 drivers, and `test/content.c`, which compares every byte: over a network that loses, repeats, reorders and damages

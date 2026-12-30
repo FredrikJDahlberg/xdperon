@@ -53,12 +53,16 @@ $(BUILD)/aeron-ping: aeron/ping.c $(TOOL) $(TOOL_HEADERS) | $(BUILD)
 $(BUILD)/aeron-version: always | $(BUILD)
 	@echo '$(AERON_VERSION)' | cmp -s - $@ || echo '$(AERON_VERSION)' >$@
 
-$(BUILD)/libxdperon_aeron.so: aeron/transport.c $(CORE_HEADERS) $(CORE_LIBRARY) $(BUILD)/aeron-version
+$(BUILD)/libxdperon_aeron.so: aeron/transport.c aeron/xdperon_counters.h $(CORE_HEADERS) $(CORE_LIBRARY) $(BUILD)/aeron-version
 	$(CC) $(ALL_CFLAGS) -fPIC -shared -fvisibility=hidden -D_GNU_SOURCE $(AERON_INCLUDES) \
 		-DAERON_VERSION='"$(AERON_VERSION)"' aeron/transport.c $(CORE_LIBRARY) -o $@ -lxdp -lbpf
 
 $(BUILD)/content: test/content.c test/contents.h $(TOOL) $(TOOL_HEADERS) | $(BUILD)
 	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE $(AERON_INCLUDES) test/content.c $(TOOL) -o $@ \
+		-L$(AERON_BUILD)/lib -Wl,-rpath,$(abspath $(AERON_BUILD))/lib -laeron
+
+$(BUILD)/kernel-channels: examples/kernel_channels.c aeron/xdperon_counters.h | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE $(AERON_INCLUDES) examples/kernel_channels.c -o $@ \
 		-L$(AERON_BUILD)/lib -Wl,-rpath,$(abspath $(AERON_BUILD))/lib -laeron
 
 # The transport for tests: it ends the driver at the first misuse of memory, which must have $(CC)'s libasan preloaded.
