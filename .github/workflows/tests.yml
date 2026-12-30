@@ -27,7 +27,7 @@ jobs:
   aeron:
     name: Aeron's C driver
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     env:
       AERON: ${{ github.workspace }}/aeron-source
       AERON_TAG: 1.54.4
@@ -41,15 +41,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang gcc g++ iproute2 libbpf-dev libbsd-dev libxdp-dev \
             linux-libc-dev make uuid-dev zlib1g-dev
 
-      - name: Restore Aeron
-        id: cache
-        uses: actions/cache@v6
-        with:
-          path: ${{ env.AERON }}
-          key: aeron-${{ runner.os }}-${{ env.AERON_COMMIT }}-${{ hashFiles('.github/workflows/tests.yml') }}
-
       - name: Build Aeron
-        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           git clone -q --depth 1 --branch "${AERON_TAG}" https://github.com/aeron-io/aeron.git "${AERON}"
           test "$(git -C "${AERON}" rev-parse HEAD)" = "${AERON_COMMIT}"
