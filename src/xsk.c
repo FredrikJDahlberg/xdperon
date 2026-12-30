@@ -81,6 +81,7 @@ struct xsk_transport
     uint32_t free_count;
     struct packet_address local;
     uint32_t queue;
+    uint64_t damaged;
     uint64_t wake_failures;
     int wake_error; // the last one
 };
@@ -156,7 +157,15 @@ static void xsk_poll(struct transport* base, transport_handler handler, void* co
         uint8_t* frame = xsk_umem__get_data(self->memory, xsk_umem__add_offset_to_addr(descriptor->addr));
         if (packet_parse(frame, descriptor->len, &from, &to, &payload, &length) && to.ip == self->local.ip)
         {
-            handler(context, &from, &to, payload, length);
+            // The kernel would have checked this, but XDP comes before it.
+            if (packet_intact(frame))
+            {
+                handler(context, &from, &to, payload, length);
+            }
+            else
+            {
+                ++self->damaged;
+            }
         }
     }
     xsk_ring_cons__release(&self->rx, received);
@@ -192,8 +201,7 @@ bool xsk_queue(struct transport* base, uint16_t from_port, const struct packet_a
     uint8_t* frame = xsk_umem__get_data(self->memory, address);
     memcpy(frame + PACKET_HEADER_LENGTH, payload, length);
     struct xdp_desc* descriptor = xsk_ring_prod__tx_desc(&self->tx, index);
-    *descriptor =
-        (struct xdp_desc){ .addr = address, .len = (uint32_t)packet_write_headers(frame, &from, to, length) };
+    *descriptor = (struct xdp_desc){ .addr = address, .len = (uint32_t)packet_write_headers(frame, &from, to, length) };
     xsk_ring_prod__submit(&self->tx, 1);
     return true;
 }
@@ -240,6 +248,10 @@ static void xsk_report(struct transport* base)
                (unsigned long long)statistics.rx_dropped, (unsigned long long)statistics.rx_ring_full,
                (unsigned long long)statistics.rx_fill_ring_empty_descs,
                (unsigned long long)statistics.tx_invalid_descs);
+    }
+    if (self->damaged)
+    {
+        printf("xsk: dropped %llu datagrams with a wrong checksum\n", (unsigned long long)self->damaged);
     }
     if (self->wake_failures)
     {

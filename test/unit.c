@@ -43,6 +43,62 @@ static void headers_round_trip(size_t payload_length)
     CHECK(!packet_parse(frame, length, &read_from, &read_to, &payload, &read_length));
 }
 
+// Whatever bit changes behind the Ethernet header, the datagram is refused.
+static void damage_is_noticed(size_t payload_length)
+{
+    uint8_t frame[256];
+    memset(frame, 0x5a, sizeof(frame));
+    const struct packet_address from = { { 2, 0, 0, 0, 0, 1 }, inet_addr("10.0.0.1"), htons(40101) };
+    const struct packet_address to = { { 2, 0, 0, 0, 0, 2 }, inet_addr("10.0.0.2"), htons(40100) };
+    const size_t length = packet_write_headers(frame, &from, &to, payload_length);
+    CHECK(packet_intact(frame));
+    struct packet_address address;
+    uint8_t* payload;
+    size_t read_length;
+    for (size_t bit = 14 * 8; bit < length * 8; ++bit)
+    {
+        frame[bit / 8] ^= (uint8_t)(1 << bit % 8);
+        CHECK(!packet_parse(frame, length, &address, &address, &payload, &read_length) || !packet_intact(frame));
+        frame[bit / 8] ^= (uint8_t)(1 << bit % 8);
+    }
+    memset(frame + 40, 0, 2); // a sender may leave the checksum out
+    CHECK(packet_intact(frame));
+}
+
+// Of any bytes at all, nothing outside the frame is read: the sanitizer watches the ends of the allocation.
+static void any_bytes_are_safe(void)
+{
+    srand(1);
+    int parsed = 0;
+    for (int round = 0; round < 200000; ++round)
+    {
+        const size_t length = (size_t)(rand() % 100);
+        uint8_t* frame = malloc(length ? length : 1);
+        CHECK(frame);
+        for (size_t i = 0; i < length; ++i)
+        {
+            frame[i] = (uint8_t)rand();
+        }
+        if (length >= PACKET_HEADER_LENGTH) // else hardly any would get past the first checks
+        {
+            memcpy(frame + 12, (const uint8_t[]){ 8, 0, 0x45 }, 3);
+            frame[23] = 17;
+            frame[38] = 0;
+        }
+        struct packet_address address;
+        uint8_t* payload;
+        size_t payload_length;
+        if (packet_parse(frame, length, &address, &address, &payload, &payload_length))
+        {
+            CHECK(payload + payload_length <= frame + length);
+            packet_intact(frame);
+            ++parsed;
+        }
+        free(frame);
+    }
+    CHECK(parsed > 1000);
+}
+
 // The example IPv4 header of RFC 1071's well-known worked case, with checksum b861.
 static void ip_checksum_is_the_standard_one(void)
 {
@@ -113,6 +169,10 @@ int main(void)
     the_newest_peers_are_kept();
     headers_round_trip(24);
     headers_round_trip(101);
+    damage_is_noticed(24);
+    damage_is_noticed(101);
+    damage_is_noticed(103);
+    any_bytes_are_safe();
     ip_checksum_is_the_standard_one();
     percentiles();
     large_values_are_within_a_thousandth();

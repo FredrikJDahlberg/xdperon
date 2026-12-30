@@ -23,16 +23,22 @@ static uint16_t get16(const uint8_t* at)
     return (uint16_t)(at[0] << 8 | at[1]);
 }
 
-static uint32_t sum(const uint8_t* data, size_t length, uint32_t total)
+// The sum behind the Internet checksum is the same in either byte order (RFC 1071). It is taken in this host's, four
+// bytes at a time, and is stored without swapping.
+static uint64_t sum(const uint8_t* data, size_t length, uint64_t total)
 {
-    for (; length > 1; data += 2, length -= 2)
+    for (; length >= 4; data += 4, length -= 4)
     {
-        total += get16(data);
+        uint32_t word;
+        memcpy(&word, data, 4);
+        total += word;
     }
-    return length ? total + ((uint32_t)data[0] << 8) : total;
+    uint32_t rest = 0;
+    memcpy(&rest, data, length);
+    return total + rest;
 }
 
-static uint16_t fold(uint32_t total)
+static uint16_t fold(uint64_t total)
 {
     while (total >> 16)
     {
@@ -43,7 +49,7 @@ static uint16_t fold(uint32_t total)
 
 uint16_t packet_udp_checksum(const uint8_t* ip_header, size_t udp_length)
 {
-    const uint32_t pseudo = sum(ip_header + 12, 8, PROTOCOL_UDP + (uint32_t)udp_length);
+    const uint64_t pseudo = sum(ip_header + 12, 8, htons((uint16_t)(PROTOCOL_UDP + udp_length)));
     return fold(sum(ip_header + IP_LENGTH, udp_length, pseudo));
 }
 
@@ -63,15 +69,17 @@ size_t packet_write_headers(uint8_t* frame, const struct packet_address* from, c
     ip[9] = PROTOCOL_UDP;
     memcpy(ip + 12, &from->ip, 4);
     memcpy(ip + 16, &to->ip, 4);
-    put16(ip + 10, fold(sum(ip, IP_LENGTH, 0)));
+    const uint16_t ip_checksum = fold(sum(ip, IP_LENGTH, 0));
+    memcpy(ip + 10, &ip_checksum, 2);
 
     uint8_t* udp = ip + IP_LENGTH;
     memcpy(udp, &from->port, 2);
     memcpy(udp + 2, &to->port, 2);
     put16(udp + 4, (uint16_t)(UDP_LENGTH + payload_length));
     put16(udp + 6, 0);
-    const uint16_t checksum = packet_udp_checksum(ip, UDP_LENGTH + payload_length);
-    put16(udp + 6, checksum ? checksum : 0xffff); // 0 means "no checksum"
+    uint16_t checksum = packet_udp_checksum(ip, UDP_LENGTH + payload_length);
+    checksum = checksum ? checksum : 0xffff; // 0 means "no checksum"
+    memcpy(udp + 6, &checksum, 2);
     return PACKET_HEADER_LENGTH + payload_length;
 }
 
@@ -99,4 +107,11 @@ bool packet_parse(uint8_t* frame, size_t frame_length, struct packet_address* fr
     *payload = frame + PACKET_HEADER_LENGTH;
     *payload_length = udp_length - UDP_LENGTH;
     return true;
+}
+
+bool packet_intact(const uint8_t* frame)
+{
+    const uint8_t* ip = frame + ETHERNET_LENGTH;
+    const uint8_t* udp = ip + IP_LENGTH;
+    return fold(sum(ip, IP_LENGTH, 0)) == 0 && (get16(udp + 6) == 0 || packet_udp_checksum(ip, get16(udp + 4)) == 0);
 }

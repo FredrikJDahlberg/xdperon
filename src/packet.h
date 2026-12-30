@@ -26,7 +26,10 @@ size_t packet_write_headers(uint8_t* frame, const struct packet_address* from, c
 bool packet_parse(uint8_t* frame, size_t frame_length, struct packet_address* from, struct packet_address* to,
                   uint8_t** payload, size_t* payload_length);
 
-// The UDP checksum over the pseudo-header, header and payload: 0 when the stored checksum is right.
+// Whether the checksums of a datagram that packet_parse has read are right. A sender may leave UDP's out.
+bool packet_intact(const uint8_t* frame);
+
+// The UDP checksum, in network byte order, over the pseudo-header, header and payload: 0 when the stored checksum is right.
 uint16_t packet_udp_checksum(const uint8_t* ip_header, size_t udp_length);
 
 #endif
