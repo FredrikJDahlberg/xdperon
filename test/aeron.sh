@@ -311,8 +311,9 @@ churn() {
 refused() {
     local name="$1" message="$2"
     shift 2
-    if (in_space a timeout 5 env AERON_THREADING_MODE=SHARED_NETWORK "AERON_DRIVER_DYNAMIC_LIBRARIES=${LIBRARY}" \
-        AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_MEDIA=xdperon_transport "$@" "${BINARIES}/aeronmd") \
+    # shellcheck disable=SC2086 # DRIVER_ENV is a list
+    if (in_space a timeout 5 env ${DRIVER_ENV:-} AERON_THREADING_MODE=SHARED_NETWORK \
+        "AERON_DRIVER_DYNAMIC_LIBRARIES=${LIBRARY}" AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_MEDIA=xdperon_transport "$@" "${BINARIES}/aeronmd") \
         >"${OUT}/refused" 2>&1 || ! grep -q "${message}" "${OUT}/refused"; then
         fail "refusal: ${name}"
     fi
