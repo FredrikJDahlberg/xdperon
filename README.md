@@ -1,14 +1,20 @@
 # xdperon
 
-AF_XDP for low-latency UDP on Linux, in two parts:
+xdperon sends and receives UDP datagrams on Linux with less delay than an ordinary socket. It uses AF_XDP, which passes
+them between a program and the network card without most of the kernel's network stack. A small
+[eBPF program](#how-it-uses-ebpf) picks out the datagrams that are for xdperon; all other traffic goes to the kernel as
+before.
 
-- `xdperon-ping` measures how much AF_XDP saves: the round-trip latency of UDP datagrams between two hosts, over an
-  ordinary kernel socket or over AF_XDP, with the same code around both.
-- `libxdperon_aeron.so` is an AF_XDP transport for Aeron's C media driver. At 100k messages a second a round
-  trip took 19 µs at p50, against 24 for the best UDP: see [With Aeron](#with-aeron).
+It has two parts:
 
-Both use [eBPF](#how-it-uses-ebpf) to take their datagrams off the network interface before the kernel's network stack
-sees them.
+- **A transport for [Aeron](https://github.com/aeron-io/aeron)'s C media driver**, `libxdperon_aeron.so`. The driver
+  loads it by name, and neither the driver nor Aeron's clients need changing. At 100k messages a second a round trip
+  between two hosts took 19 µs at p50, against 24 µs for UDP at its best settings. See [With Aeron](#with-aeron).
+- **A C library**, `libxdperon.a`, with the AF_XDP code itself. The transport is built on it, and other programs can be
+  too. See [In another program](#in-another-program).
+
+A tool comes with them: `xdperon-ping` measures round trips between two hosts over an ordinary socket or over AF_XDP, to
+show what AF_XDP saves on your own network. See [Measuring with xdperon-ping](#measuring-with-xdperon-ping).
 
 ## Results
 
@@ -80,7 +86,7 @@ make                      # build/xdperon-ping and build/libxdperon.a
 
 It needs root, for loading the XDP program, and Linux 5.11 or later for `--busy-poll` with AF_XDP.
 
-## Using it
+## Measuring with xdperon-ping
 
 ```sh
 sudo build/xdperon-ping pong --interface ens5 --transport xdp
