@@ -266,13 +266,13 @@ contents() {
 mac_of() { # <a|b>
     ip netns exec "${ID}$1" cat "/sys/class/net/veth-$1/address"
 }
-harm_network() {
-    local port
+harm_network() { # [share of packets to damage]
+    local port damage="${1:-1%}"
     ip -n "${A}" neigh replace 10.98.0.2 lladdr "$(mac_of b)" dev veth-a nud permanent
     ip -n "${B}" neigh replace 10.98.0.1 lladdr "$(mac_of a)" dev veth-b nud permanent
     for port in to-a to-b; do
         ip netns exec "${NETWORK}" tc qdisc replace dev "${port}" root netem limit 100000 \
-            loss 1% duplicate 1% corrupt 1% delay 1ms reorder 90% || fail "netem"
+            loss 1% duplicate 1% corrupt "${damage}" delay 1ms reorder 90% || fail "netem"
     done
 }
 heal_network() {
@@ -427,7 +427,10 @@ run() {
         # The largest datagrams that AF_XDP carries, 1,472 bytes, and the smallest that the kernel must split.
         contents "contents, MTU 1472" xdp xdp 1 20000 5000 AERON_MTU_LENGTH=1472
         carried_by_xdp a
+        # Those without damage: of two flipped bits, one in each packet, UDP's checksum misses 1 pair in 32.
+        harm_network 0%
         contents "contents, MTU 1504" xdp xdp 1 20000 5000 AERON_MTU_LENGTH=1504
+        harm_network
         contents "contents, many channels" xdp xdp 40 50 5000
         heal_network
         ;;
