@@ -26,7 +26,7 @@ then, as it does now; a comparison on 30 December found no cost.
 | 100k | 24 / 33 | **19 / 29** |
 | 400k | 29 / 42 | **22 / 32** |
 | 800k | 48 / 106 | **24 / 36** |
-| Highest rate held, on 30 December | 1.0M | **5.4M** |
+| Highest rate held | 800k to 1.2M | **5.4M**, on 30 December |
 
 **A three-member Aeron Cluster**, [seqeron](https://github.com/FredrikJDahlberg/seqeron), from when a message was due to
 be sent until the client on the leader's host had it back, replicated:

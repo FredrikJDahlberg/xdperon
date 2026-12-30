@@ -99,7 +99,10 @@ until Aeron fell behind: a message not sent or lost, or a p99 of 1 ms or more. T
 | AF_XDP, before | 4.8M, 4.7M, 4.7M | 70 / 162 at 4.7M |
 | AF_XDP, now | 5.4M, 5.4M, 5.4M | 86 / 204 |
 
-Why it now holds more than before is not known: it does more for each datagram. On the way there, medians of the three
+UDP may hold a little more at its best, with `net.core.busy_read` and two threads: on 29 December that did better than
+this setup at 800k, and fell behind at 1.2M.
+
+Why xdperon now holds more than before is not known: it does more for each datagram. On the way there, medians of the three
 climbs, p50 / p99 in µs:
 
 | Messages a second | Before | Now |
