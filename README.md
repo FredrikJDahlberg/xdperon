@@ -168,6 +168,8 @@ second's update costs the thread a few microseconds.
 - **Peers' MAC addresses are learned from what they send.** The first datagrams to a peer go through the kernel, which
   resolves the address, and so do those to a peer not heard for two seconds. This also covers gateways and a peer that
   moves to another host.
+- **The driver must be of the release that the library was built for**, as its structures are compiled in. Another is
+  refused at the start, by its version number: a changed Aeron with the same number is not noticed.
 - **The sender and receiver must share a thread**, as they share the AF_XDP sockets. The threading mode `DEDICATED` is
   refused.
 - **Pin the network thread to a core of its own**, away from those that take the interface's interrupts, as xdperon pins

@@ -39,6 +39,8 @@ $(BUILD)/xdperon-ping: $(SOURCES) $(wildcard src/*.h) $(CORE_HEADERS) $(CORE_LIB
 # driver is, and AERON_BUILD where CMake built it.
 AERON ?= ../aeron
 AERON_BUILD ?= $(AERON)/build
+# As Aeron's own build reads it.
+AERON_VERSION ?= $(or $(shell grep -m 1 -E '^[0-9]+(\.[0-9]+)+' $(AERON)/version.txt),$(error no version in $(AERON)/version.txt))
 AERON_INCLUDES := -isystem $(AERON)/aeron-client/src/main/c -isystem $(AERON)/aeron-driver/src/main/c
 
 aeron: $(BUILD)/libxdperon_aeron.so
@@ -47,9 +49,13 @@ $(BUILD)/aeron-ping: aeron/ping.c $(TOOL) $(TOOL_HEADERS) | $(BUILD)
 	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE $(AERON_INCLUDES) aeron/ping.c $(TOOL) -o $@ \
 		-L$(AERON_BUILD)/lib -Wl,-rpath,$(abspath $(AERON_BUILD))/lib -laeron
 
-$(BUILD)/libxdperon_aeron.so: aeron/transport.c $(CORE_HEADERS) $(CORE_LIBRARY)
-	$(CC) $(ALL_CFLAGS) -fPIC -shared -fvisibility=hidden -D_GNU_SOURCE $(AERON_INCLUDES) aeron/transport.c \
-		$(CORE_LIBRARY) -o $@ -lxdp -lbpf
+# Written only when it changes, so that the transport is built again for another release.
+$(BUILD)/aeron-version: always | $(BUILD)
+	@echo '$(AERON_VERSION)' | cmp -s - $@ || echo '$(AERON_VERSION)' >$@
+
+$(BUILD)/libxdperon_aeron.so: aeron/transport.c $(CORE_HEADERS) $(CORE_LIBRARY) $(BUILD)/aeron-version
+	$(CC) $(ALL_CFLAGS) -fPIC -shared -fvisibility=hidden -D_GNU_SOURCE $(AERON_INCLUDES) \
+		-DAERON_VERSION='"$(AERON_VERSION)"' aeron/transport.c $(CORE_LIBRARY) -o $@ -lxdp -lbpf
 
 $(BUILD)/content: test/content.c test/contents.h $(TOOL) $(TOOL_HEADERS) | $(BUILD)
 	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE $(AERON_INCLUDES) test/content.c $(TOOL) -o $@ \
@@ -59,6 +65,10 @@ $(BUILD)/content: test/content.c test/contents.h $(TOOL) $(TOOL_HEADERS) | $(BUI
 SANITIZE := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 aeron-sanitized:
 	$(MAKE) aeron BUILD=$(BUILD)/sanitized CFLAGS="-O1 -g $(SANITIZE)"
+
+# And one that says it was built for another release, which the driver must refuse.
+aeron-mismatched:
+	$(MAKE) aeron BUILD=$(BUILD)/mismatched AERON_VERSION=0.0.0
 
 # From the sources, not the library, so that the memory checker covers the core.
 $(BUILD)/socket: test/socket.c test/contents.h core/packet.c core/xsk.c $(CORE_HEADERS) $(BUILD)/xdperon.bpf.o
@@ -77,4 +87,4 @@ check: unit
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all aeron aeron-sanitized unit check clean
+.PHONY: always all aeron aeron-sanitized aeron-mismatched unit check clean

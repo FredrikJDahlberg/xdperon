@@ -18,6 +18,7 @@
 #include <time.h>
 
 #include "aeron_driver_context.h"
+#include "aeron_driver_version.h"
 #include "media/aeron_udp_channel_transport.h"
 #include "media/aeron_udp_channel_transport_bindings.h"
 #include "media/aeron_udp_transport_poller.h"
@@ -163,6 +164,19 @@ static int allocate_counters(aeron_counters_manager_t* manager)
     return 0;
 }
 
+// The driver's structures are compiled in, and another release may have changed them. AERON_VERSION is the source tree's.
+static bool is_same_release(void)
+{
+    const char* driver = aeron_driver_version_text();
+    if (strcmp(driver, AERON_VERSION) == 0)
+    {
+        return true;
+    }
+    AERON_SET_ERR(EINVAL, "libxdperon_aeron.so was built for Aeron %s, and this driver is %s: build it again with AERON "
+                          "set to the driver's source tree", AERON_VERSION, driver);
+    return false;
+}
+
 static int open_engine(aeron_driver_context_t* context)
 {
     const char* interface = getenv("XDPERON_INTERFACE");
@@ -254,6 +268,10 @@ static struct owner* find_owner(const aeron_udp_transport_poller_t* poller)
 static int poller_init(aeron_udp_transport_poller_t* poller, aeron_driver_context_t* context,
                        aeron_udp_channel_transport_affinity_t affinity)
 {
+    if (!is_same_release())
+    {
+        return -1;
+    }
     if (affinity == AERON_UDP_CHANNEL_TRANSPORT_AFFINITY_CONDUCTOR) // the name resolver's, on another thread
     {
         return aeron_udp_transport_poller_init(poller, context, affinity);
