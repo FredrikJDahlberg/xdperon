@@ -10,15 +10,12 @@
 // the same one: its threading mode SHARED_NETWORK, SHARED or INVOKER. The conductor opens and closes channels on a
 // thread of its own and touches only the map of ports.
 #include <errno.h>
-#include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
 
 #include "aeron_driver_context.h"
 #include "media/aeron_udp_channel_transport.h"
@@ -30,7 +27,6 @@
 
 enum
 {
-    IP_AND_UDP_LENGTH = 28,
     SOCKET_ACTIVE_MS = 1000, // well above the 100 to 200 ms between Aeron's heartbeats and status messages
     COUNT_INTERVAL_MS = 1000,
     COUNTER_TYPE_ID = 7880, // Aeron leaves those from 1000 to others
@@ -50,6 +46,7 @@ enum counter
     BUFFERS_FULL,
     KERNEL_DROPS,
     STRAYS,
+    INTERFACE_DROPS,
     COUNTERS
 };
 
@@ -63,6 +60,7 @@ static const char* const counter_labels[COUNTERS] = {
     "xdperon: times that no send buffer was free",
     "xdperon: datagrams dropped by the kernel before AF_XDP",
     "xdperon: datagrams on another queue, left to the kernel",
+    "xdperon: packets dropped by the interface, of any traffic",
 };
 
 // The sender's or the receiver's poller. Either may find the other's datagrams in the ring, so each one's callback is
@@ -95,6 +93,7 @@ static struct
     struct owner owners[2];
     int64_t now_ms;
     bool sockets_due;
+    bool report; // on closing
     struct peers peers;
     aeron_udp_channel_transport_t* by_port[65536];
     int64_t received; // in this poll, not counted yet
@@ -142,6 +141,7 @@ static void count_the_rest(void)
     aeron_counter_set_release(engine.counters[BUFFERS_FULL], (int64_t)counts.full);
     aeron_counter_set_release(engine.counters[KERNEL_DROPS], (int64_t)counts.dropped);
     aeron_counter_set_release(engine.counters[STRAYS], (int64_t)counts.strays);
+    aeron_counter_set_release(engine.counters[INTERFACE_DROPS], (int64_t)counts.interface_dropped);
 }
 
 // The driver sets up its pollers before it starts its threads, so its counters are free to add to.
@@ -176,8 +176,9 @@ static int open_engine(aeron_driver_context_t* context)
     long queue;
     long busy_poll;
     long generic;
+    long report;
     if (!read_number("XDPERON_QUEUE", 255, &queue) || !read_number("XDPERON_BUSY_POLL_US", 1000000, &busy_poll) ||
-        !read_number("XDPERON_GENERIC_XDP", 1, &generic))
+        !read_number("XDPERON_GENERIC_XDP", 1, &generic) || !read_number("XDPERON_REPORT", 1, &report))
     {
         return -1;
     }
@@ -193,52 +194,38 @@ static int open_engine(aeron_driver_context_t* context)
     }
     options.copy = !copy || strcmp(copy, "auto") == 0 ? COPY_AUTO : strcmp(copy, "on") == 0 ? COPY_FORCE : COPY_ZERO;
 
-    struct ifreq address = { 0 };
-    strncpy(address.ifr_name, interface, IFNAMSIZ - 1);
-    address.ifr_addr.sa_family = AF_INET;
-    struct ifreq mtu = address;
-    const int any = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    const bool found = any >= 0 && ioctl(any, SIOCGIFADDR, &address) == 0 && ioctl(any, SIOCGIFMTU, &mtu) == 0;
-    const int reason = errno;
-    if (any >= 0)
+    if (!find_interface_ip(interface, &options.local_ip))
     {
-        close(any);
-    }
-    if (!found)
-    {
-        AERON_SET_ERR(reason, "cannot read the IPv4 address and MTU of %s", interface);
+        AERON_SET_ERR(errno, "cannot read the IPv4 address of %s", interface);
         return -1;
     }
 
     memset(&engine, 0, sizeof(engine));
-    engine.ip = ((const struct sockaddr_in*)&address.ifr_addr)->sin_addr.s_addr;
-    engine.max_payload = (size_t)mtu.ifr_mtu - IP_AND_UDP_LENGTH;
-    if (engine.max_payload > MAX_FRAME_PAYLOAD)
-    {
-        engine.max_payload = MAX_FRAME_PAYLOAD;
-    }
+    engine.ip = options.local_ip;
     engine.now_ms = coarse_ms();
-    options.local_ip = engine.ip;
+    engine.report = report;
     engine.xsk = xsk_open(&options);
     if (!engine.xsk)
     {
         AERON_SET_ERR(EIO, "%s", xsk_error());
         return -1;
     }
+    const size_t fits = xsk_max_payload(engine.xsk);
+    engine.max_payload = fits < MAX_FRAME_PAYLOAD ? fits : MAX_FRAME_PAYLOAD;
     if (allocate_counters(context->counters_manager) < 0)
     {
         engine.xsk->close(engine.xsk);
         engine.xsk = NULL;
         return -1;
     }
+    printf("xsk: %s\n", xsk_description(engine.xsk));
     return 0;
 }
 
 static void close_engine(void)
 {
     count_the_rest();
-    long report;
-    if (read_number("XDPERON_REPORT", 1, &report) && report)
+    if (engine.report)
     {
         printf("aeron: sent %llu datagrams by AF_XDP and %llu by the kernel, received %llu and %llu, dropped %llu\n",
                (unsigned long long)*engine.counters[SENT], (unsigned long long)*engine.counters[SENT_BY_KERNEL],
@@ -512,6 +499,11 @@ static int channel_send(aeron_udp_channel_data_paths_t* data_paths, aeron_udp_ch
         return sent;
     }
 
+    // All or none: after a part, Aeron would send the whole again.
+    if (!xsk_has_room(engine.xsk, (uint32_t)count))
+    {
+        return 0;
+    }
     struct packet_address destination = { .ip = to->sin_addr.s_addr, .port = to->sin_port };
     memcpy(destination.mac, mac, PACKET_MAC_LENGTH);
     size_t sent = 0;

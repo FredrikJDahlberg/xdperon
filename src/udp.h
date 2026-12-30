@@ -8,7 +8,4 @@
 // Exits the process with a message when it cannot open.
 struct transport* udp_open(const struct transport_options* options);
 
-// Exits the process with a message. In main.c.
-__attribute__((noreturn, format(printf, 1, 2))) void fail(const char* format, ...);
-
 #endif

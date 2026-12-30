@@ -8,7 +8,9 @@ ALL_CFLAGS := -std=gnu11 -Wall -Wextra -Werror $(CFLAGS)
 CORE := neighbour packet peers xsk
 CORE_HEADERS := $(wildcard core/*.h)
 CORE_LIBRARY := $(BUILD)/libxdperon.a
-SOURCES := src/main.c src/histogram.c src/udp.c
+TOOL := src/tool.c src/histogram.c
+TOOL_HEADERS := src/tool.h src/histogram.h
+SOURCES := src/main.c src/udp.c $(TOOL)
 
 all: $(CORE_LIBRARY) $(BUILD)/xdperon-ping
 
@@ -41,16 +43,16 @@ AERON_INCLUDES := -isystem $(AERON)/aeron-client/src/main/c -isystem $(AERON)/ae
 
 aeron: $(BUILD)/libxdperon_aeron.so
 
-$(BUILD)/aeron-ping: aeron/ping.c src/histogram.c src/histogram.h | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE $(AERON_INCLUDES) aeron/ping.c src/histogram.c -o $@ \
+$(BUILD)/aeron-ping: aeron/ping.c $(TOOL) $(TOOL_HEADERS) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE $(AERON_INCLUDES) aeron/ping.c $(TOOL) -o $@ \
 		-L$(AERON_BUILD)/lib -Wl,-rpath,$(abspath $(AERON_BUILD))/lib -laeron
 
 $(BUILD)/libxdperon_aeron.so: aeron/transport.c $(CORE_HEADERS) $(CORE_LIBRARY)
 	$(CC) $(ALL_CFLAGS) -fPIC -shared -fvisibility=hidden -D_GNU_SOURCE $(AERON_INCLUDES) aeron/transport.c \
 		$(CORE_LIBRARY) -o $@ -lxdp -lbpf
 
-$(BUILD)/content: test/content.c test/contents.h | $(BUILD)
-	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE $(AERON_INCLUDES) test/content.c -o $@ \
+$(BUILD)/content: test/content.c test/contents.h $(TOOL) $(TOOL_HEADERS) | $(BUILD)
+	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE $(AERON_INCLUDES) test/content.c $(TOOL) -o $@ \
 		-L$(AERON_BUILD)/lib -Wl,-rpath,$(abspath $(AERON_BUILD))/lib -laeron
 
 # The transport for tests: it ends the driver at the first misuse of memory, which must have $(CC)'s libasan preloaded.

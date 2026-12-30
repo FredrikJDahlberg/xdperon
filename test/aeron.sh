@@ -348,6 +348,7 @@ counters() {
         at_least "${side}" 100 "datagrams received by AF_XDP"
         at_least "${side}" 0 "times that no send buffer was free"
         at_least "${side}" 0 "datagrams dropped by the kernel before AF_XDP"
+        at_least "${side}" 0 "packets dropped by the interface, of any traffic"
     done
     at_least a 1 "datagrams sent by the kernel"
     at_least b 10 "datagrams dropped, with a wrong checksum"
@@ -437,6 +438,7 @@ run() {
         refused "no interface" "XDPERON_INTERFACE must" X=1
         refused "unknown interface" "nosuch0" XDPERON_INTERFACE=nosuch0
         refused "bad queue" "XDPERON_QUEUE must" XDPERON_INTERFACE=veth-a XDPERON_QUEUE=x
+        refused "bad report" "XDPERON_REPORT must" XDPERON_INTERFACE=veth-a XDPERON_REPORT=yes
         ;;
     contents)
         harm_network

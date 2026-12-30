@@ -300,21 +300,25 @@ held() { # held <file>
 
 limit() {
     load_state
-    local file climb each config rate step best steps
+    local file climb each config rate step best more steps
     file="${WORK}/limit-$(date -u +%Y%m%dT%H%M%SZ).txt"
     echo "# ${TYPE} ${AZ} ${VERSIONS:-}" >"${file}"
     for climb in $(seq "${CLIMBS}"); do
         for each in ${LIMITS}; do
             IFS=: read -r config rate step <<<"${each}"
             best=none
+            more=', and maybe more: that was the last step'
             for ((steps = 0; steps < 20; ++steps)); do
                 aeron_one "${config}" "${rate}" "${file}" || die "${config} failed: see ${file} and ${file}.drivers"
                 echo "  ${config} ${rate}: $(grep '^latency' "${file}" | tail -1)"
-                held "${file}" || break
+                held "${file}" || {
+                    more=
+                    break
+                }
                 best="${rate}"
                 rate=$((rate + step))
             done
-            echo "${climb}/${CLIMBS} ${config} held ${best}" | tee -a "${file}"
+            echo "${climb}/${CLIMBS} ${config} held ${best}${more}" | tee -a "${file}"
         done
     done
     echo "results: ${file}"
@@ -381,21 +385,24 @@ down() {
         aws ec2 wait instance-terminated --instance-ids ${ids}
     fi
     local left=
-    remove() { # remove <id> <aws ec2 arguments>
-        local id="$1"
+    remove() { # remove <its name in the state> <aws ec2 arguments>
+        local name="$1"
         shift
-        [[ -z "${id}" ]] || aws ec2 "$@" >/dev/null || left="${left} ${id}"
+        [[ -z "${!name:-}" ]] || aws ec2 "$@" >/dev/null || left="${left}${name}=${!name}"$'\n'
     }
-    remove "${GROUP:-}" delete-security-group --group-id "${GROUP:-}"
-    remove "${SUBNET:-}" delete-subnet --subnet-id "${SUBNET:-}"
+    remove GROUP delete-security-group --group-id "${GROUP:-}"
+    remove SUBNET delete-subnet --subnet-id "${SUBNET:-}"
     [[ -z "${GATEWAY:-}" ]] ||
         aws ec2 detach-internet-gateway --internet-gateway-id "${GATEWAY}" --vpc-id "${VPC}" || true
-    remove "${GATEWAY:-}" delete-internet-gateway --internet-gateway-id "${GATEWAY:-}"
-    remove "${VPC:-}" delete-vpc --vpc-id "${VPC:-}"
-    remove "${KEY:-}" delete-key-pair --key-name "${KEY:-}"
-    [[ -z "${left}" ]] || echo "could not remove:${left}"
-    mv "${STATE}" "${STATE}.removed"
+    remove GATEWAY delete-internet-gateway --internet-gateway-id "${GATEWAY:-}"
+    remove VPC delete-vpc --vpc-id "${VPC:-}"
+    remove KEY delete-key-pair --key-name "${KEY:-}"
     rm -f "${WORK}/key"
+    if [[ -n "${left}" ]]; then
+        printf '%s' "${left}" >"${STATE}" # only these, as what is gone cannot be removed again
+        die "the instances are gone, but these could not be removed; run down again: ${left//$'\n'/ }"
+    fi
+    mv "${STATE}" "${STATE}.removed"
     echo "removed; instances left with this project's tag:"
     aws ec2 describe-instances --filters "Name=tag:project,Values=${NAME}" \
         Name=instance-state-name,Values=pending,running,stopping,stopped \

@@ -117,8 +117,10 @@ cc -I core program.c build/libxdperon.a -lxdp -lbpf
 - **One `xsk_open` for each interface**, as each attaches its own XDP program. It receives on one queue, or on all with
   `ALL_QUEUES`, and sends on the first.
 - **The caller finds MAC addresses**, with `resolve_mac` or by learning them from what arrives, as `core/peers.h` does.
-- **The caller keeps payloads within the interface's MTU**, less 28 bytes: sending checks only that they fit a buffer,
-  `XSK_MAX_PAYLOAD`.
+- **A payload that does not fit the interface's MTU is refused.** `xsk_max_payload` gives the most, from the MTU at the
+  time of opening.
+- **The library prints nothing** but in `report`. `xsk_error` says why something failed, and `xsk_description` what was
+  opened. libbpf's own messages go where the program sends them.
 - **It does not reserve ports.** The kernel may give the same one to another program.
 
 ## With Aeron
@@ -153,12 +155,13 @@ The driver's counters, which `AeronStat` shows while it runs, include xdperon's 
 | datagrams received by AF_XDP, by the kernel | The same for receiving |
 | datagrams on another queue, left to the kernel | Unset `XDPERON_QUEUE`; or the interface has got more since |
 | datagrams dropped, with a wrong checksum | Damage on the way, or a virtual link's unfinished checksums, as below |
-| datagrams dropped by the kernel before AF_XDP | The driver does not keep up |
+| datagrams dropped by the kernel before AF_XDP | The driver does not keep up, in copy mode |
+| packets dropped by the interface, of any traffic | The same with zero-copy, where the network card drops them; other traffic's count too |
 | datagrams dropped, for a channel just closed | Harmless |
 | times that no send buffer was free | The network card does not keep up |
 
 The network thread writes them. The sent and received ones are exact at any moment; the others may be a second old. That
-second's update costs the thread about half a microsecond.
+second's update costs the thread a few microseconds.
 
 - **Every channel also has its UDP socket.** It reserves the port, and carries what AF_XDP does not: other interfaces,
   loopback, multicast, IPv6, datagrams larger than the MTU, and channels that ask for media timestamps.
@@ -182,7 +185,7 @@ second's update costs the thread about half a microsecond.
 drivers, and `test/content.c`, which compares every byte: over a network that loses, repeats, reorders and damages
 packets, and while channels are opened and closed beside a stream. It needs Aeron's CMake build, `make build/content`,
 `ethtool`, and about 1 GB in `/dev/shm`. `make aeron-sanitized` builds the transport with a memory checker for it.
-GitHub runs it all on each push.
+GitHub runs it all on each pull request.
 
 `sudo test/cluster.sh <aeron's binaries> build/libxdperon_aeron.so <seqeron> <flat|routed> xdp` runs a three-member
 [seqeron](https://github.com/FredrikJDahlberg/seqeron) cluster, an Aeron Cluster, on simulated hosts in one subnet or

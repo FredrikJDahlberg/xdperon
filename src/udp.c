@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "tool.h"
 #include "udp.h"
 
 enum

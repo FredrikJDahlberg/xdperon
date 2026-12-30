@@ -27,7 +27,11 @@ enum
 {
     MOST_BYTES = 1472, // a 1,500-byte MTU, less the IP and UDP headers
     SEND_BUFFERS = 2048,
+    RECEIVE_BUFFERS = 2048,
     ROUNDS = 40,
+    BURSTS = 40, // as of so many streams of Aeron's, between two polls
+    BURST = 4,
+    PASSES = 200,
     QUEUES = 4 // of the interfaces that namespaces.sh makes for "queues"
 };
 
@@ -98,6 +102,7 @@ static void every_length(struct side* sender, struct side* receiver)
 static void fill(struct side* sender, struct side* receiver)
 {
     const uint64_t before = sender->sent;
+    CHECK(xsk_has_room(sender->transport, SEND_BUFFERS), "buffers were lost");
     while (queue_next(sender, receiver))
     {
         CHECK(sender->sent - before <= SEND_BUFFERS, "more datagrams than buffers");
@@ -111,12 +116,64 @@ static void fill(struct side* sender, struct side* receiver)
     }
 }
 
+// Many small bursts between two polls of the sender. All of them arrive before the next poll, so there is always room.
+static void many_bursts(struct side* sender, struct side* receiver)
+{
+    const time_t give_up = time(NULL) + 20;
+    for (int pass = 0; pass < PASSES; ++pass)
+    {
+        sender->transport->poll(sender->transport, on_datagram, receiver);
+        for (int burst = 0; burst < BURSTS; ++burst)
+        {
+            CHECK(xsk_has_room(sender->transport, BURST), "pass %d, burst %d", pass, burst);
+            for (int i = 0; i < BURST; ++i)
+            {
+                CHECK(queue_next(sender, receiver), "pass %d, burst %d", pass, burst);
+            }
+            xsk_flush(sender->transport);
+            while (sender->received < sender->sent)
+            {
+                CHECK(time(NULL) < give_up, "%llu of %llu datagrams arrived", (unsigned long long)sender->received,
+                      (unsigned long long)sender->sent);
+                receiver->transport->poll(receiver->transport, on_datagram, sender);
+            }
+        }
+    }
+}
+
 // The buffers are counted afterwards, by fill().
 static void too_long(struct side* sender, const struct side* receiver)
 {
-    static const uint8_t payload[XSK_MAX_PAYLOAD + 1];
+    static const uint8_t payload[MOST_BYTES + 1];
+    CHECK(xsk_max_payload(sender->transport) == MOST_BYTES, "%zu", xsk_max_payload(sender->transport));
     CHECK(!xsk_queue(sender->transport, sender->address.port, &receiver->address, payload, sizeof(payload)), "queued");
     CHECK(!sender->transport->send(sender->transport, &receiver->address, payload, sizeof(payload)), "sent");
+}
+
+static void ignore(void* context, const struct packet_address* from, const struct packet_address* to, uint8_t* payload,
+                   size_t length)
+{
+    (void)context;
+    (void)from;
+    (void)to;
+    (void)payload;
+    (void)length;
+}
+
+// A receiver that does not poll loses datagrams, and its counts must say so. Leaves the two sides out of step.
+static void overload(struct side* sender, const struct side* receiver)
+{
+    const time_t give_up = time(NULL) + 5;
+    for (int sent = 0; sent < 3 * RECEIVE_BUFFERS;)
+    {
+        CHECK(time(NULL) < give_up, "only %d datagrams sent", sent);
+        sent += queue_next(sender, receiver);
+        sender->transport->poll(sender->transport, ignore, NULL);
+    }
+    struct xsk_counts counts;
+    xsk_count(receiver->transport, &counts);
+    CHECK(counts.dropped > 0 && counts.interface_dropped > 0, "%llu dropped, %llu by the interface",
+          (unsigned long long)counts.dropped, (unsigned long long)counts.interface_dropped);
 }
 
 static void open_side(struct side* side, const char* interface, const char* ip, uint8_t mac, int queue, bool generic)
@@ -129,15 +186,18 @@ static void open_side(struct side* side, const char* interface, const char* ip, 
                                                             .queue = queue,
                                                             .generic_xdp = generic });
     CHECK(side->transport, "%s: %s", interface, xsk_error());
+    printf("xsk: %s\n", xsk_description(side->transport));
 }
 
 static void check_counts(const struct side* side, uint64_t full)
 {
     struct xsk_counts counts;
     xsk_count(side->transport, &counts);
-    CHECK(counts.full == full && counts.damaged == 0 && counts.dropped == 0 && counts.strays == 0,
-          "%llu full, %llu damaged, %llu dropped, %llu strays", (unsigned long long)counts.full,
-          (unsigned long long)counts.damaged, (unsigned long long)counts.dropped, (unsigned long long)counts.strays);
+    CHECK(counts.full == full && counts.damaged == 0 && counts.dropped == 0 && counts.strays == 0 &&
+              counts.interface_dropped == 0,
+          "%llu full, %llu damaged, %llu dropped, %llu strays, %llu by the interface", (unsigned long long)counts.full,
+          (unsigned long long)counts.damaged, (unsigned long long)counts.dropped, (unsigned long long)counts.strays,
+          (unsigned long long)counts.interface_dropped);
 }
 
 // What a veth interface sends on one queue arrives on the same one at the other end. One side receives on all of them,
@@ -185,6 +245,8 @@ int main(int count, char** arguments)
     open_side(&b, arguments[2], "10.96.0.2", 2, 0, generic);
     every_length(&a, &b);
     every_length(&b, &a);
+    many_bursts(&a, &b);
+    many_bursts(&b, &a);
     too_long(&a, &b);
     too_long(&b, &a);
     for (int round = 0; round < ROUNDS; ++round)
@@ -193,6 +255,10 @@ int main(int count, char** arguments)
         fill(&b, &a);
     }
     check_counts(&a, ROUNDS);
+    if (!generic) // veth counts only what its own XDP path loses
+    {
+        overload(&a, &b);
+    }
     a.transport->close(a.transport);
     b.transport->close(b.transport);
     printf("%llu datagrams compared\n", (unsigned long long)(a.received + b.received));
