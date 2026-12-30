@@ -50,6 +50,7 @@ enum counter
     BUFFERS_FULL,
     KERNEL_DROPS,
     STRAYS,
+    INTERFACE_DROPS,
     COUNTERS
 };
 
@@ -63,6 +64,7 @@ static const char* const counter_labels[COUNTERS] = {
     "xdperon: times that no send buffer was free",
     "xdperon: datagrams dropped by the kernel before AF_XDP",
     "xdperon: datagrams on another queue, left to the kernel",
+    "xdperon: packets dropped by the interface, of any traffic",
 };
 
 // The sender's or the receiver's poller. Either may find the other's datagrams in the ring, so each one's callback is
@@ -95,6 +97,7 @@ static struct
     struct owner owners[2];
     int64_t now_ms;
     bool sockets_due;
+    bool report; // on closing
     struct peers peers;
     aeron_udp_channel_transport_t* by_port[65536];
     int64_t received; // in this poll, not counted yet
@@ -142,6 +145,7 @@ static void count_the_rest(void)
     aeron_counter_set_release(engine.counters[BUFFERS_FULL], (int64_t)counts.full);
     aeron_counter_set_release(engine.counters[KERNEL_DROPS], (int64_t)counts.dropped);
     aeron_counter_set_release(engine.counters[STRAYS], (int64_t)counts.strays);
+    aeron_counter_set_release(engine.counters[INTERFACE_DROPS], (int64_t)counts.interface_dropped);
 }
 
 // The driver sets up its pollers before it starts its threads, so its counters are free to add to.
@@ -176,8 +180,9 @@ static int open_engine(aeron_driver_context_t* context)
     long queue;
     long busy_poll;
     long generic;
+    long report;
     if (!read_number("XDPERON_QUEUE", 255, &queue) || !read_number("XDPERON_BUSY_POLL_US", 1000000, &busy_poll) ||
-        !read_number("XDPERON_GENERIC_XDP", 1, &generic))
+        !read_number("XDPERON_GENERIC_XDP", 1, &generic) || !read_number("XDPERON_REPORT", 1, &report))
     {
         return -1;
     }
@@ -218,6 +223,7 @@ static int open_engine(aeron_driver_context_t* context)
         engine.max_payload = MAX_FRAME_PAYLOAD;
     }
     engine.now_ms = coarse_ms();
+    engine.report = report;
     options.local_ip = engine.ip;
     engine.xsk = xsk_open(&options);
     if (!engine.xsk)
@@ -237,8 +243,7 @@ static int open_engine(aeron_driver_context_t* context)
 static void close_engine(void)
 {
     count_the_rest();
-    long report;
-    if (read_number("XDPERON_REPORT", 1, &report) && report)
+    if (engine.report)
     {
         printf("aeron: sent %llu datagrams by AF_XDP and %llu by the kernel, received %llu and %llu, dropped %llu\n",
                (unsigned long long)*engine.counters[SENT], (unsigned long long)*engine.counters[SENT_BY_KERNEL],

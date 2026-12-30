@@ -291,7 +291,7 @@ aeron-counters-check() {
             }
             if (count["xdperon: datagrams dropped, with a wrong checksum"]) { print "  damaged datagrams"; bad = 1 }
             if (count["xdperon: datagrams on another queue, left to the kernel"]) { print "  another queue"; bad = 1 }
-            if (shown != 9) { print "  " shown + 0 " counters, not 9"; bad = 1 }
+            if (shown != 10) { print "  " shown + 0 " counters, not 10"; bad = 1 }
             exit bad
         }'
 }

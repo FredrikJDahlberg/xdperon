@@ -153,12 +153,13 @@ The driver's counters, which `AeronStat` shows while it runs, include xdperon's 
 | datagrams received by AF_XDP, by the kernel | The same for receiving |
 | datagrams on another queue, left to the kernel | Unset `XDPERON_QUEUE`; or the interface has got more since |
 | datagrams dropped, with a wrong checksum | Damage on the way, or a virtual link's unfinished checksums, as below |
-| datagrams dropped by the kernel before AF_XDP | The driver does not keep up |
+| datagrams dropped by the kernel before AF_XDP | The driver does not keep up, in copy mode |
+| packets dropped by the interface, of any traffic | The same with zero-copy, where the network card drops them; other traffic's count too |
 | datagrams dropped, for a channel just closed | Harmless |
 | times that no send buffer was free | The network card does not keep up |
 
 The network thread writes them. The sent and received ones are exact at any moment; the others may be a second old. That
-second's update costs the thread about half a microsecond.
+second's update costs the thread a few microseconds.
 
 - **Every channel also has its UDP socket.** It reserves the port, and carries what AF_XDP does not: other interfaces,
   loopback, multicast, IPv6, datagrams larger than the MTU, and channels that ask for media timestamps.
