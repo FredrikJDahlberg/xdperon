@@ -36,7 +36,8 @@ be sent until the client on the leader's host had it back, replicated:
 | 100k | 30 / 44 | **27 / 38** |
 | 466k | 42 / 55 | **32 / 46** |
 | 909k | 56 / 72 | **37 / 52** |
-| 1.14M, the highest rate both held | 76 / 98 | **44 / 65** |
+| 1.14M | 76 / 98 | **44 / 65** |
+| Highest rate held, on 30 December | 1.25M | **1.31M to 1.38M** |
 
 ## How it uses eBPF
 

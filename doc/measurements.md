@@ -140,7 +140,21 @@ to be sent until the client had it back, committed by the cluster. p50 / p99 in 
 | 1.14M | 76 / 98 | 44 / 65 | |
 | 1.42M | fell behind | fell behind | |
 
-In the second session the AF_XDP runs came after the others, on the same hosts. seqeron's own document of this,
+**The highest rate in smaller steps**, 30 December 2026, on other hosts in us-east-1, with checksums verified: steps of
+5 % from 1.08M, five ramps of each in turn, 10 s a step. Medians of p50 / p99 in µs:
+
+| Messages a second | UDP | AF_XDP |
+| --- | --- | --- |
+| 1.08M | 68 / 94 | 51 / 68 |
+| 1.13M | 70 / 95 | 52 / 72 |
+| 1.19M | 74 / 98 | 54 / 83 |
+| 1.25M | 77 / 105 | 57 / 84 |
+| 1.31M | fell behind in all five | 76 / 147 |
+| 1.38M | | held in two of five |
+
+That is a quarter of what Aeron alone holds over AF_XDP, so there the network is probably not the limit.
+
+In the second session of 29 December the AF_XDP runs came after the others, on the same hosts. seqeron's own document of this,
 `doc/records/plans/network-settings.md`, also has its Java driver.
 
 ## The comparison
