@@ -32,7 +32,37 @@ enum
 {
     IP_AND_UDP_LENGTH = 28,
     SOCKET_ACTIVE_MS = 1000, // well above the 100 to 200 ms between Aeron's heartbeats and status messages
+    COUNT_INTERVAL_MS = 1000,
+    COUNTER_TYPE_ID = 7880, // Aeron leaves those from 1000 to others
     MAX_FRAME_PAYLOAD = 3400 // what fits a 4,096-byte frame with the kernel's headroom, and Aeron's MTU lengths
+};
+
+// Counters of the driver's, as its own system counters are, for AeronStat and the like to show. The network thread is
+// their only writer. Those from DAMAGED on are brought up to date once a second, as they take system calls.
+enum counter
+{
+    SENT,
+    SENT_BY_KERNEL,
+    RECEIVED,
+    RECEIVED_BY_KERNEL,
+    UNCLAIMED,
+    DAMAGED,
+    BUFFERS_FULL,
+    KERNEL_DROPS,
+    STRAYS,
+    COUNTERS
+};
+
+static const char* const counter_labels[COUNTERS] = {
+    "xdperon: datagrams sent by AF_XDP",
+    "xdperon: datagrams sent by the kernel",
+    "xdperon: datagrams received by AF_XDP",
+    "xdperon: datagrams received by the kernel",
+    "xdperon: datagrams dropped, for a channel just closed",
+    "xdperon: datagrams dropped, with a wrong checksum",
+    "xdperon: times that no send buffer was free",
+    "xdperon: datagrams dropped by the kernel before AF_XDP",
+    "xdperon: datagrams on another queue, left to the kernel",
 };
 
 // The sender's or the receiver's poller. Either may find the other's datagrams in the ring, so each one's callback is
@@ -67,11 +97,9 @@ static struct
     bool sockets_due;
     struct peers peers;
     aeron_udp_channel_transport_t* by_port[65536];
-    uint64_t sent;
-    uint64_t sent_by_kernel;
-    uint64_t received;
-    uint64_t received_by_kernel;
-    uint64_t dropped;
+    int64_t received; // in this poll, not counted yet
+    int64_t count_at_ms;
+    volatile int64_t* counters[COUNTERS];
     uint64_t socket_checks; // of channels that AF_XDP carries
 } engine;
 
@@ -101,7 +129,41 @@ static bool read_number(const char* name, long most, long* value)
     return true;
 }
 
-static int open_engine(void)
+static void add_to(enum counter counter, int64_t more)
+{
+    aeron_counter_get_and_add_release(engine.counters[counter], more);
+}
+
+static void count_the_rest(void)
+{
+    struct xsk_counts counts;
+    xsk_count(engine.xsk, &counts);
+    aeron_counter_set_release(engine.counters[DAMAGED], (int64_t)counts.damaged);
+    aeron_counter_set_release(engine.counters[BUFFERS_FULL], (int64_t)counts.full);
+    aeron_counter_set_release(engine.counters[KERNEL_DROPS], (int64_t)counts.dropped);
+    aeron_counter_set_release(engine.counters[STRAYS], (int64_t)counts.strays);
+}
+
+// The driver sets up its pollers before it starts its threads, so its counters are free to add to.
+static int allocate_counters(aeron_counters_manager_t* manager)
+{
+    for (int32_t i = 0; i < COUNTERS; ++i)
+    {
+        const int32_t id = aeron_counters_manager_allocate(manager, COUNTER_TYPE_ID, (const uint8_t*)&i, sizeof(i),
+                                                           counter_labels[i], strlen(counter_labels[i]));
+        if (id < 0)
+        {
+            AERON_APPEND_ERR("%s", "cannot add the counters of AF_XDP");
+            return -1;
+        }
+        aeron_counters_manager_counter_registration_id(manager, id, id);
+        aeron_counters_manager_counter_owner_id(manager, id, AERON_NULL_VALUE);
+        engine.counters[i] = aeron_counters_manager_addr(manager, id);
+    }
+    return 0;
+}
+
+static int open_engine(aeron_driver_context_t* context)
 {
     const char* interface = getenv("XDPERON_INTERFACE");
     if (!interface)
@@ -163,18 +225,25 @@ static int open_engine(void)
         AERON_SET_ERR(EIO, "%s", xsk_error());
         return -1;
     }
+    if (allocate_counters(context->counters_manager) < 0)
+    {
+        engine.xsk->close(engine.xsk);
+        engine.xsk = NULL;
+        return -1;
+    }
     return 0;
 }
 
 static void close_engine(void)
 {
+    count_the_rest();
     long report;
     if (read_number("XDPERON_REPORT", 1, &report) && report)
     {
         printf("aeron: sent %llu datagrams by AF_XDP and %llu by the kernel, received %llu and %llu, dropped %llu\n",
-               (unsigned long long)engine.sent, (unsigned long long)engine.sent_by_kernel,
-               (unsigned long long)engine.received, (unsigned long long)engine.received_by_kernel,
-               (unsigned long long)engine.dropped);
+               (unsigned long long)*engine.counters[SENT], (unsigned long long)*engine.counters[SENT_BY_KERNEL],
+               (unsigned long long)*engine.counters[RECEIVED], (unsigned long long)*engine.counters[RECEIVED_BY_KERNEL],
+               (unsigned long long)*engine.counters[UNCLAIMED]);
         printf("aeron: checked those channels' sockets %llu times\n", (unsigned long long)engine.socket_checks);
         engine.xsk->report(engine.xsk);
         fflush(stdout);
@@ -218,7 +287,7 @@ static int poller_init(aeron_udp_transport_poller_t* poller, aeron_driver_contex
     {
         return -1;
     }
-    if (!engine.xsk && open_engine() < 0)
+    if (!engine.xsk && open_engine(context) < 0)
     {
         aeron_udp_transport_poller_close(poller);
         return -1;
@@ -286,7 +355,7 @@ static void on_datagram(void* context, const struct packet_address* from, const 
     struct owner* owner = transport ? ((struct channel*)transport->bindings_clientd)->owner : NULL;
     if (!owner || !owner->receive)
     {
-        ++engine.dropped;
+        add_to(UNCLAIMED, 1);
         return;
     }
     struct sockaddr_storage source;
@@ -315,7 +384,7 @@ static int receive_from_socket(aeron_udp_channel_transport_t* transport, struct 
     const int received = aeron_udp_channel_transport_recvmmsg(transport, messages, count, bytes, receive, clientd);
     if (channel && received > 0)
     {
-        engine.received_by_kernel += (uint64_t)received;
+        add_to(RECEIVED_BY_KERNEL, received);
         channel->active_until_ms = engine.now_ms + SOCKET_ACTIVE_MS;
         channel->owner->active_until_ms = channel->active_until_ms;
     }
@@ -342,6 +411,16 @@ static int poller_poll(aeron_udp_transport_poller_t* poller, struct mmsghdr* mes
     *looked = engine.now_ms;
 
     engine.xsk->poll(engine.xsk, on_datagram, NULL);
+    if (engine.received)
+    {
+        add_to(RECEIVED, engine.received);
+        engine.received = 0;
+    }
+    if (engine.now_ms >= engine.count_at_ms)
+    {
+        count_the_rest();
+        engine.count_at_ms = engine.now_ms + COUNT_INTERVAL_MS;
+    }
     const int datagrams = owner->datagrams;
     *bytes += owner->bytes;
     owner->datagrams = 0;
@@ -428,7 +507,7 @@ static int channel_send(aeron_udp_channel_data_paths_t* data_paths, aeron_udp_ch
         const int sent = aeron_udp_channel_transport_send(data_paths, transport, address, messages, count, bytes);
         if (channel && sent > 0)
         {
-            engine.sent_by_kernel += (uint64_t)sent;
+            add_to(SENT_BY_KERNEL, sent);
         }
         return sent;
     }
@@ -445,7 +524,7 @@ static int channel_send(aeron_udp_channel_data_paths_t* data_paths, aeron_udp_ch
     if (sent)
     {
         xsk_flush(engine.xsk);
-        engine.sent += sent;
+        add_to(SENT, (int64_t)sent);
     }
     return (int)sent;
 }

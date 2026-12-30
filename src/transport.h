@@ -58,6 +58,16 @@ bool xsk_queue(struct transport* self, uint16_t from_port, const struct packet_a
                size_t length);
 void xsk_flush(struct transport* self);
 
+// Totals since the socket was opened. The first two cost nothing to read, the others a system call each.
+struct xsk_counts
+{
+    uint64_t damaged; // received with a wrong checksum
+    uint64_t full;    // times that a datagram found no send buffer
+    uint64_t dropped; // by the kernel, on their way to the socket
+    uint64_t strays;  // left to the kernel, as they came on another queue
+};
+void xsk_count(struct transport* self, struct xsk_counts* counts);
+
 // Fills in the MAC address of an IPv4 neighbour on the interface, asking for it if need be.
 bool resolve_mac(const char* interface, struct packet_address* peer);
 

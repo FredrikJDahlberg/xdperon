@@ -53,7 +53,8 @@ hook with libbpf when they start. There it runs for each packet that arrives, be
 | --- | --- | --- | --- |
 | `endpoints` | hash | The addresses and ports to redirect | The process, as ports are opened and closed |
 | `sockets` | XSKMAP | The AF_XDP socket of each queue | The process, once at the start |
-| `arrivals` | per-CPU array | Redirected datagrams by queue, for the report at the end | The eBPF program |
+| `arrivals` | per-CPU array | Those datagrams by queue, for the report at the end | The eBPF program |
+| `strays` | per-CPU array | How many of them went on to the kernel, as their queue has no socket | The eBPF program |
 
 eBPF is only on the receiving side: what AF_XDP sends goes from the process to the interface's queue through the
 AF_XDP socket. All else is ordinary C in user space.
@@ -118,6 +119,21 @@ sudo env AERON_DRIVER_DYNAMIC_LIBRARIES=$PWD/build/libxdperon_aeron.so \
 | `XDPERON_BUSY_POLL_US`, `XDPERON_GENERIC_XDP=1` | As the options of `xdperon-ping` |
 | `XDPERON_REPORT=1` | Prints on closing what AF_XDP and the kernel each carried |
 
+The driver's counters, which `AeronStat` shows while it runs, include xdperon's own (type 7880):
+
+| Counter, after `xdperon:` | What it tells |
+| --- | --- |
+| datagrams sent by AF_XDP, by the kernel | Many by the kernel: AF_XDP cannot carry them, or the peer is silent |
+| datagrams received by AF_XDP, by the kernel | The same for receiving |
+| datagrams on another queue, left to the kernel | Give the interface one queue, or steer the flow |
+| datagrams dropped, with a wrong checksum | Damage on the way, or a virtual link's unfinished checksums, as below |
+| datagrams dropped by the kernel before AF_XDP | The driver does not keep up |
+| datagrams dropped, for a channel just closed | Harmless |
+| times that no send buffer was free | The network card does not keep up |
+
+The network thread writes them. The sent and received ones are exact at any moment; the others may be a second old. That
+second's update costs the thread about half a microsecond.
+
 - **Every channel also has its UDP socket.** It reserves the port, and carries what AF_XDP does not: other interfaces,
   loopback, multicast, IPv6, datagrams larger than the MTU, and channels that ask for media timestamps.
 - **Peers' MAC addresses are learned from what they send.** The first datagrams to a peer go through the kernel, which
@@ -128,7 +144,7 @@ sudo env AERON_DRIVER_DYNAMIC_LIBRARIES=$PWD/build/libxdperon_aeron.so \
 - **A channel's socket is looked at every few milliseconds**, as each look is a system call, and on every pass while it
   has something to give. So the first datagram that comes that way may wait: one from this host to its own address, or
   one that arrives on another queue than the socket's, as below.
-- **Damaged datagrams are dropped**, by their IP and UDP checksums, as the kernel would. `XDPERON_REPORT` counts them.
+- **Damaged datagrams are dropped**, by their IP and UDP checksums, as the kernel would. A counter shows how many.
   A kernel that sends over a virtual link, such as veth, may leave the checksum unfinished, and then all of its
   datagrams are dropped: turn that off at the sender with `ethtool -K <interface> tx off`.
 - `AERON_SOCKET_SO_RCVBUF` still limits the receiver window, though AF_XDP does not use that buffer. The socket options

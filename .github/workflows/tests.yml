@@ -49,7 +49,7 @@ jobs:
             -DAERON_UNIT_TESTS=OFF -DAERON_SYSTEM_TESTS=OFF -DBUILD_AERON_ARCHIVE_API=OFF \
             -DAERON_BUILD_DOCUMENTATION=OFF
           cmake --build "${AERON}/build" -j "$(nproc)" \
-            --target aeronmd cping cpong streaming_publisher rate_subscriber
+            --target aeronmd AeronStat cping cpong streaming_publisher rate_subscriber
 
       - name: Build the transport, plain and with the memory checker
         run: make aeron aeron-sanitized build/content
@@ -61,4 +61,4 @@ jobs:
       - name: Run Aeron over it with the memory checker
         run: |
           sudo DRIVER_ENV="LD_PRELOAD=$(gcc -print-file-name=libasan.so)" test/aeron.sh "${AERON}/build/binaries" \
-            build/sanitized/libxdperon_aeron.so build/content ping others contents churn
+            build/sanitized/libxdperon_aeron.so build/content ping others contents churn counters

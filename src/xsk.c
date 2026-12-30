@@ -67,6 +67,9 @@ struct xsk_transport
     struct transport base;
     struct bpf_object* program;
     int endpoints;
+    int strays;
+    uint64_t* per_cpu; // room to read a map's value for each CPU
+    int cpus;
     int link;
     struct xsk_umem* umem;
     struct xsk_socket* socket;
@@ -82,6 +85,7 @@ struct xsk_transport
     struct packet_address local;
     uint32_t queue;
     uint64_t damaged;
+    uint64_t full;
     uint64_t wake_failures;
     int wake_error; // the last one
 };
@@ -191,6 +195,7 @@ bool xsk_queue(struct transport* base, uint16_t from_port, const struct packet_a
     uint32_t index;
     if (self->free_count == 0 || xsk_ring_prod__reserve(&self->tx, 1, &index) != 1)
     {
+        ++self->full;
         reclaim_sent(self);
         wake_transmit(self);
         return false;
@@ -237,6 +242,33 @@ void xsk_remove_port(struct transport* base, uint16_t port)
     bpf_map_delete_elem(self->endpoints, &endpoint);
 }
 
+// The kernel's values of a per-CPU map entry, added up.
+static bool read_sum(const struct xsk_transport* self, int map, uint32_t key, uint64_t* total)
+{
+    *total = 0;
+    if (bpf_map_lookup_elem(map, &key, self->per_cpu) != 0)
+    {
+        return false;
+    }
+    for (int cpu = 0; cpu < self->cpus; ++cpu)
+    {
+        *total += self->per_cpu[cpu];
+    }
+    return true;
+}
+
+void xsk_count(struct transport* base, struct xsk_counts* counts)
+{
+    const struct xsk_transport* self = (struct xsk_transport*)base;
+    struct xdp_statistics statistics = { 0 };
+    socklen_t length = sizeof(statistics);
+    getsockopt(self->fd, SOL_XDP, XDP_STATISTICS, &statistics, &length);
+    *counts = (struct xsk_counts){ .damaged = self->damaged,
+                                   .full = self->full,
+                                   .dropped = statistics.rx_dropped + statistics.rx_ring_full };
+    read_sum(self, self->strays, 0, &counts->strays);
+}
+
 static void xsk_report(struct transport* base)
 {
     struct xsk_transport* self = (struct xsk_transport*)base;
@@ -259,28 +291,17 @@ static void xsk_report(struct transport* base)
                (unsigned long long)self->wake_failures, strerror(self->wake_error));
     }
 
-    const int cpus = libbpf_num_possible_cpus();
     const int arrivals = bpf_object__find_map_fd_by_name(self->program, "arrivals");
-    uint64_t* counts = cpus > 0 ? calloc((size_t)cpus, sizeof(*counts)) : NULL;
-    if (!counts)
-    {
-        return;
-    }
+    uint64_t total;
     // The lookup fails past the map's last queue.
-    for (uint32_t queue = 0; bpf_map_lookup_elem(arrivals, &queue, counts) == 0; ++queue)
+    for (uint32_t queue = 0; read_sum(self, arrivals, queue, &total); ++queue)
     {
-        uint64_t total = 0;
-        for (int cpu = 0; cpu < cpus; ++cpu)
-        {
-            total += counts[cpu];
-        }
         if (total)
         {
             printf("xdp: %llu datagrams arrived on queue %u%s\n", (unsigned long long)total, queue,
                    queue == self->queue ? "" : ", which has no socket: use --queue or steer the flow");
         }
     }
-    free(counts);
 }
 
 static void xsk_close(struct transport* base)
@@ -296,6 +317,7 @@ static void xsk_close(struct transport* base)
         xsk_umem__delete(self->umem);
     }
     bpf_object__close(self->program);
+    free(self->per_cpu);
     if (self->memory)
     {
         munmap(self->memory, UMEM_SIZE);
@@ -319,6 +341,13 @@ static bool attach_program(struct xsk_transport* self, const struct transport_op
         return failed("cannot load the XDP program: %s (run as root)", strerror(errno));
     }
     self->endpoints = bpf_object__find_map_fd_by_name(self->program, "endpoints");
+    self->strays = bpf_object__find_map_fd_by_name(self->program, "strays");
+    self->cpus = libbpf_num_possible_cpus();
+    self->per_cpu = self->cpus > 0 ? calloc((size_t)self->cpus, sizeof(*self->per_cpu)) : NULL;
+    if (!self->per_cpu)
+    {
+        return failed("cannot count the CPUs, or out of memory");
+    }
     if (options->local_port && !xsk_add_port(&self->base, options->local_port))
     {
         return false;

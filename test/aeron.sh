@@ -10,6 +10,7 @@
 #   contents  every byte compared, over a network that loses, repeats, reorders and damages packets
 #   churn     channels opened and closed beside a stream at full speed, some with datagrams still on their way, and
 #             every byte compared
+#   counters  what AeronStat shows of the transport while the drivers run
 #   unbound   round trips from sockets bound to no address, and what they cost in system calls
 set -euo pipefail
 
@@ -42,7 +43,9 @@ ip netns add "${NETWORK}"
 ip -n "${NETWORK}" link add bridge type bridge
 ip -n "${NETWORK}" link set bridge up
 ip link add veth-a netns "${A}" type veth peer name to-a netns "${NETWORK}"
-ip link add veth-b netns "${B}" type veth peer name to-b netns "${NETWORK}"
+# The second has two queues, of which the bridge uses the first.
+ip link add veth-b netns "${B}" numrxqueues 2 numtxqueues 2 type veth peer name to-b netns "${NETWORK}" \
+    numrxqueues 1 numtxqueues 1
 ip -n "${A}" addr add 10.98.0.1/24 dev veth-a
 ip -n "${B}" addr add 10.98.0.2/24 dev veth-b
 for side in "${A} veth-a" "${B} veth-b"; do
@@ -307,6 +310,59 @@ churn() {
         "$(cat "${OUT}/checker")"
 }
 
+# shown <a|b> <label>: the counter's value
+shown() {
+    "${BINARIES}/AeronStat" -d "/dev/shm/${ID}/$1" -w false |
+        awk -v label="xdperon: $2" -F ' - ' '$2 == label { sub(/.*:/, "", $1); gsub(/[^0-9]/, "", $1); print $1 }'
+}
+at_least() { # <a|b> <least> <label>
+    local value
+    value="$(shown "$1" "$3")"
+    ((${value:--1} >= $2)) || fail "counters: driver $1, $3: ${value:-not shown}"
+}
+
+counters() {
+    local side
+    rm -f "${OUT}"/*
+    harm_network
+    start_driver a xdp
+    start_driver b xdp
+    local test=(10.98.0.2 20130 3000 1 20000 1000)
+    (in_space a timeout 40 "${CONTENT}" send "${test[@]}") >"${OUT}/sender" 2>&1 &
+    (in_space b timeout 40 "${CONTENT}" check "${test[@]}") >"${OUT}/checker" 2>&1 || fail "counters: checker"
+    heal_network
+    sleep 1.5 # some are brought up to date each second
+    for side in a b; do
+        at_least "${side}" 100 "datagrams sent by AF_XDP"
+        at_least "${side}" 100 "datagrams received by AF_XDP"
+        at_least "${side}" 0 "times that no send buffer was free"
+        at_least "${side}" 0 "datagrams dropped by the kernel before AF_XDP"
+    done
+    at_least a 1 "datagrams sent by the kernel"
+    at_least b 10 "datagrams dropped, with a wrong checksum"
+    [[ "$(shown b "datagrams on another queue, left to the kernel")" == 0 ]] || fail "counters: strays"
+    stop_driver a
+    stop_driver b
+
+    # Here everything comes on another queue than the socket's, and still gets through.
+    rm -f "${OUT}"/*
+    start_driver a xdp
+    start_driver b xdp XDPERON_QUEUE=1
+    (in_space b "${BINARIES}/cpong" -c "${PING_CHANNEL}" -C "${PONG_CHANNEL}") >"${OUT}/pong" 2>&1 &
+    local pong=$!
+    (in_space a timeout 40 "${BINARIES}/cping" -c "${PING_CHANNEL}" -C "${PONG_CHANNEL}" -m 500 -w 10) \
+        >"${OUT}/ping" 2>&1 || fail "another queue: ping"
+    kill -INT "${pong}"
+    wait "${pong}" || true
+    sleep 1.5
+    at_least b 500 "datagrams on another queue, left to the kernel"
+    at_least b 500 "datagrams received by the kernel"
+    [[ "$(shown b "datagrams received by AF_XDP")" == 0 ]] || fail "another queue: AF_XDP received"
+    stop_driver a
+    stop_driver b
+    printf '%-24s passed\n' "counters"
+}
+
 # refused <name> <message> <variables...>
 refused() {
     local name="$1" message="$2"
@@ -367,12 +423,13 @@ run() {
         heal_network
         ;;
     churn) churn ;;
+    counters) counters ;;
     unbound) unbound ;;
     *) fail "no test named $1" ;;
     esac
 }
 
-(($#)) || set -- ping stream others contents churn unbound
+(($#)) || set -- ping stream others contents churn counters unbound
 for name in "$@"; do
     run "${name}"
 done

@@ -49,6 +49,15 @@ struct
     __type(value, __u64);
 } arrivals SEC(".maps");
 
+// Those of them that were left to the kernel, because their queue has no socket.
+struct
+{
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} strays SEC(".maps");
+
 SEC("xdp")
 int xdperon(struct xdp_md* ctx)
 {
@@ -76,7 +85,17 @@ int xdperon(struct xdp_md* ctx)
     {
         ++*count;
     }
-    return bpf_redirect_map(&sockets, queue, XDP_PASS);
+    const long action = bpf_redirect_map(&sockets, queue, XDP_PASS);
+    if (action == XDP_PASS)
+    {
+        const __u32 only = 0;
+        count = bpf_map_lookup_elem(&strays, &only);
+        if (count)
+        {
+            ++*count;
+        }
+    }
+    return action;
 }
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";

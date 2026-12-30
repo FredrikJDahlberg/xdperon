@@ -26,7 +26,8 @@
 enum
 {
     MOST_BYTES = 1472, // a 1,500-byte MTU, less the IP and UDP headers
-    SEND_BUFFERS = 2048
+    SEND_BUFFERS = 2048,
+    ROUNDS = 40
 };
 
 struct side
@@ -133,11 +134,16 @@ int main(int count, char** arguments)
     open_side(&b, arguments[2], "10.96.0.2", 2, count == 4);
     every_length(&a, &b);
     every_length(&b, &a);
-    for (int round = 0; round < 40; ++round)
+    for (int round = 0; round < ROUNDS; ++round)
     {
         fill(&a, &b);
         fill(&b, &a);
     }
+    struct xsk_counts counts;
+    xsk_count(a.transport, &counts);
+    CHECK(counts.full == ROUNDS && counts.damaged == 0 && counts.dropped == 0 && counts.strays == 0,
+          "%llu full, %llu damaged, %llu dropped, %llu strays", (unsigned long long)counts.full,
+          (unsigned long long)counts.damaged, (unsigned long long)counts.dropped, (unsigned long long)counts.strays);
     a.transport->close(a.transport);
     b.transport->close(b.transport);
     printf("%llu datagrams compared\n", (unsigned long long)(a.received + b.received));
