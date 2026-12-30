@@ -183,7 +183,7 @@ second's update costs the thread a few microseconds.
 drivers, and `test/content.c`, which compares every byte: over a network that loses, repeats, reorders and damages
 packets, and while channels are opened and closed beside a stream. It needs Aeron's CMake build, `make build/content`,
 `ethtool`, and about 1 GB in `/dev/shm`. `make aeron-sanitized` builds the transport with a memory checker for it.
-GitHub runs it all on each push.
+GitHub runs it all on each pull request.
 
 `sudo test/cluster.sh <aeron's binaries> build/libxdperon_aeron.so <seqeron> <flat|routed> xdp` runs a three-member
 [seqeron](https://github.com/FredrikJDahlberg/seqeron) cluster, an Aeron Cluster, on simulated hosts in one subnet or
