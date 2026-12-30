@@ -113,7 +113,8 @@ cc -I core program.c build/libxdperon.a -lxdp -lbpf
 
 - **It carries datagrams and no more**: nothing is sent again, put in order or slowed down for the receiver.
 - **One thread polls and sends.** Only adding and removing ports is safe from others.
-- **One socket for each interface**, on one queue, as each attaches its own XDP program.
+- **One `xsk_open` for each interface**, as each attaches its own XDP program. It receives on one queue, or on all with
+  `ALL_QUEUES`, and sends on the first.
 - **The caller finds MAC addresses**, with `resolve_mac` or by learning them from what arrives, as `core/peers.h` does.
 - **The caller keeps payloads within the interface's MTU**, less 28 bytes: sending checks only that they fit a buffer,
   `XSK_MAX_PAYLOAD`.
@@ -138,7 +139,7 @@ sudo env AERON_DRIVER_DYNAMIC_LIBRARIES=$PWD/build/libxdperon_aeron.so \
 | Variable | Meaning |
 | --- | --- |
 | `XDPERON_INTERFACE` | Required: the interface to use |
-| `XDPERON_QUEUE` | The interface's queue, 0 unless set |
+| `XDPERON_QUEUE` | One queue of the interface to use; unset, it receives on all |
 | `XDPERON_COPY` | `auto`, `on`, or `off` to insist on zero-copy |
 | `XDPERON_BUSY_POLL_US`, `XDPERON_GENERIC_XDP=1` | As the options of `xdperon-ping` |
 | `XDPERON_REPORT=1` | Prints on closing what AF_XDP and the kernel each carried |
@@ -149,7 +150,7 @@ The driver's counters, which `AeronStat` shows while it runs, include xdperon's 
 | --- | --- |
 | datagrams sent by AF_XDP, by the kernel | Many by the kernel: AF_XDP cannot carry them, or the peer is silent |
 | datagrams received by AF_XDP, by the kernel | The same for receiving |
-| datagrams on another queue, left to the kernel | Give the interface one queue, or steer the flow |
+| datagrams on another queue, left to the kernel | Unset `XDPERON_QUEUE`; or the interface has got more since |
 | datagrams dropped, with a wrong checksum | Damage on the way, or a virtual link's unfinished checksums, as below |
 | datagrams dropped by the kernel before AF_XDP | The driver does not keep up |
 | datagrams dropped, for a channel just closed | Harmless |
@@ -163,11 +164,11 @@ second's update costs the thread about half a microsecond.
 - **Peers' MAC addresses are learned from what they send.** The first datagrams to a peer go through the kernel, which
   resolves the address, and so do those to a peer not heard for two seconds. This also covers gateways and a peer that
   moves to another host.
-- **The sender and receiver must share a thread**, as they share one AF_XDP socket. The threading mode `DEDICATED` is
+- **The sender and receiver must share a thread**, as they share the AF_XDP sockets. The threading mode `DEDICATED` is
   refused.
 - **A channel's socket is looked at every few milliseconds**, as each look is a system call, and on every pass while it
   has something to give. So the first datagram that comes that way may wait: one from this host to its own address, or
-  one that arrives on another queue than the socket's, as below.
+  one that arrives on another queue than `XDPERON_QUEUE`.
 - **Damaged datagrams are dropped**, by their IP and UDP checksums, as the kernel would. A counter shows how many.
   A kernel that sends over a virtual link, such as veth, may leave the checksum unfinished, and then all of its
   datagrams are dropped: turn that off at the sender with `ethtool -K <interface> tx off`.
@@ -213,9 +214,12 @@ interface for the test avoids that; give it a subnet of its own, or Linux may se
 
 1. **MTU.** Amazon's driver documentation gives 3,502 bytes as the most for an XDP program like this one, and EC2's
    default is 9,001: `sudo ip link set ens6 mtu 1500`.
-2. **One queue.** An AF_XDP socket receives from one queue. Either give the interface a single one,
-   `sudo ethtool -L ens6 combined 1`, or steer the port with `ethtool -N`, which ENA supports from Nitro v5 on. When
-   datagrams arrive on another queue, the counters printed at the end name it.
+2. **Queues.** xdperon receives on all of the interface's queues, 16 at the most, with one thread. Each takes 8 MB and a
+   little time in every poll, or a system call with `--busy-poll`, so give the interface no more than its other traffic
+   needs: `sudo ethtool -L ens6 combined 2`. Everything here was measured with one, and several are tried only on
+   virtual links. ENA takes an XDP program only with at most half of the queues that it can have. To use one of several,
+   name it with `--queue` and steer the port there with `ethtool -N`, which ENA supports from Nitro v5 on. When
+   datagrams arrive on a queue without a socket, the counters printed at the end name it.
 3. **Zero-copy.** Amazon's own ENA driver has it, re-enabled in 2.13.0. The one in Ubuntu's 7.0.0-1021-aws
    kernel does not. `ethtool -i ens6` shows the version, and `--copy off` tells for certain. `up` builds and loads
    Amazon's when `ENA_DRIVER` names a release and its commit. Loading it brings the MTU back to 9,001.
@@ -227,10 +231,11 @@ runs to make are in [`doc/measurements.md`](doc/measurements.md#the-comparison).
 
 ## Limits
 
-For `xdperon-ping`: IPv4 without options, one queue, one peer on the same subnet (or `--peer-mac` with the gateway's
-address), and payloads of 24 to 1,458 bytes.
+For `xdperon-ping`: IPv4 without options, one peer on the same subnet (or `--peer-mac` with the gateway's address), and
+payloads of 24 to 1,458 bytes.
 
-Not tested: network cards other than ENA, and more than three hosts on a real network.
+Not tested: several queues on a real network card, network cards other than ENA, and more than three hosts on a real
+network.
 
 ## License
 

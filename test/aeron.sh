@@ -11,6 +11,7 @@
 #   churn     channels opened and closed beside a stream at full speed, some with datagrams still on their way, and
 #             every byte compared
 #   counters  what AeronStat shows of the transport while the drivers run
+#   queues    every byte compared, while the datagrams arrive on two queues at random
 #   unbound   round trips from sockets bound to no address, and what they cost in system calls
 set -euo pipefail
 
@@ -43,9 +44,10 @@ ip netns add "${NETWORK}"
 ip -n "${NETWORK}" link add bridge type bridge
 ip -n "${NETWORK}" link set bridge up
 ip link add veth-a netns "${A}" type veth peer name to-a netns "${NETWORK}"
-# The second has two queues, of which the bridge uses the first.
+# The second has two queues, of which the bridge uses the first but in the test "queues".
 ip link add veth-b netns "${B}" numrxqueues 2 numtxqueues 2 type veth peer name to-b netns "${NETWORK}" \
-    numrxqueues 1 numtxqueues 1
+    numrxqueues 1 numtxqueues 2
+ip netns exec "${NETWORK}" ethtool -L to-b tx 1
 ip -n "${A}" addr add 10.98.0.1/24 dev veth-a
 ip -n "${B}" addr add 10.98.0.2/24 dev veth-b
 for side in "${A} veth-a" "${B} veth-b"; do
@@ -372,6 +374,26 @@ counters() {
     printf '%-24s passed\n' "counters"
 }
 
+# The lowest bit of a datagram's checksum chooses its queue, so a stream's datagrams overtake each other too.
+queues() {
+    local queue
+    ip netns exec "${NETWORK}" ethtool -L to-b tx 2
+    ip netns exec "${NETWORK}" tc qdisc add dev to-b clsact || fail "clsact"
+    for queue in 0 1; do
+        ip netns exec "${NETWORK}" tc filter add dev to-b egress protocol ip prio 1 u32 \
+            match ip protocol 17 0xff match u16 "${queue}" 1 at 26 action skbedit queue_mapping "${queue}" ||
+            fail "queues: filter"
+    done
+    contents "contents, two queues" xdp xdp 1 20000 5000
+    carried_by_xdp b
+    for queue in 0 1; do
+        grep -qE "^xdp: [0-9]{3,} datagrams arrived on queue ${queue}$" "${OUT}/driver-b" ||
+            fail "queues: nothing on queue ${queue}"
+    done
+    ip netns exec "${NETWORK}" tc qdisc del dev to-b clsact
+    ip netns exec "${NETWORK}" ethtool -L to-b tx 1
+}
+
 # refused <name> <message> <variables...>
 refused() {
     local name="$1" message="$2"
@@ -436,12 +458,13 @@ run() {
         ;;
     churn) churn ;;
     counters) counters ;;
+    queues) queues ;;
     unbound) unbound ;;
     *) fail "no test named $1" ;;
     esac
 }
 
-(($#)) || set -- ping stream others contents churn counters unbound
+(($#)) || set -- ping stream others contents churn counters queues unbound
 for name in "$@"; do
     run "${name}"
 done

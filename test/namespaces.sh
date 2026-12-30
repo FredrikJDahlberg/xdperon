@@ -95,4 +95,32 @@ ip -n xdperon-c link set veth-c up
 ip -n xdperon-c link set veth-d up
 printf '%-28s %s\n' "contents, all lengths" "$(ip netns exec xdperon-c "${SOCKET}" veth-c veth-d | tail -n 1)"
 printf '%-28s %s\n' "contents, generic" "$(ip netns exec xdperon-c "${SOCKET}" veth-c veth-d generic | tail -n 1)"
+
+# add_pair <interface> <the one at its other end> <queues>
+add_pair() {
+    ip -n xdperon-c link add "$1" numrxqueues "$3" numtxqueues "$3" type veth peer name "$2" numrxqueues "$3" \
+        numtxqueues "$3"
+    ip -n xdperon-c link set "$1" up
+    ip -n xdperon-c link set "$2" up
+}
+add_pair veth-e veth-f 4
+ip netns exec xdperon-c "${SOCKET}" veth-e veth-f queues >"${OUT}/queues" 2>&1 || fail "contents, four queues"
+for queue in 0 1 2 3; do
+    grep -qE "^xdp: [1-9][0-9]* datagrams arrived on queue ${queue}$" "${OUT}/queues" ||
+        fail "nothing on queue ${queue}"
+done
+printf '%-28s %s\n' "contents, four queues" "$(tail -n 1 "${OUT}/queues")"
+
+# More queues than one thread should look at are refused, unless one is named.
+add_pair veth-g veth-h 17
+ip -n xdperon-c addr add 10.97.0.1/24 dev veth-g
+if ip netns exec xdperon-c timeout 5 "${PING}" pong --interface veth-g --transport xdp >"${OUT}/many" 2>&1 ||
+    ! grep -q "has 17 queues" "${OUT}/many"; then
+    fail "17 queues were not refused"
+fi
+status=0
+ip netns exec xdperon-c timeout -s INT 2 "${PING}" pong --interface veth-g --transport xdp --queue 16 \
+    >"${OUT}/many" 2>&1 || status=$?
+((status == 124)) || fail "one queue of 17: ${status}"
+grep -q "^xsk: veth-g queue 16," "${OUT}/many" || fail "one queue of 17"
 echo "namespace tests passed"
