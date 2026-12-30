@@ -110,6 +110,14 @@ static void fill(struct side* sender, struct side* receiver)
     }
 }
 
+// The buffers are counted afterwards, by fill().
+static void too_long(struct side* sender, const struct side* receiver)
+{
+    static const uint8_t payload[XSK_MAX_PAYLOAD + 1];
+    CHECK(!xsk_queue(sender->transport, sender->address.port, &receiver->address, payload, sizeof(payload)), "queued");
+    CHECK(!sender->transport->send(sender->transport, &receiver->address, payload, sizeof(payload)), "sent");
+}
+
 static void open_side(struct side* side, const char* interface, const char* ip, uint8_t mac, bool generic)
 {
     side->address = (struct packet_address){ { 2, 0, 0, 0, 0, mac }, inet_addr(ip), htons(40100) };
@@ -134,6 +142,8 @@ int main(int count, char** arguments)
     open_side(&b, arguments[2], "10.96.0.2", 2, count == 4);
     every_length(&a, &b);
     every_length(&b, &a);
+    too_long(&a, &b);
+    too_long(&b, &a);
     for (int round = 0; round < ROUNDS; ++round)
     {
         fill(&a, &b);
