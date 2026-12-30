@@ -9,8 +9,10 @@
 // The sender and the receiver share the AF_XDP sockets, whose rings are for one thread. So the driver must run both on
 // the same one: its threading mode SHARED_NETWORK, SHARED or INVOKER. The conductor opens and closes channels on a
 // thread of its own and touches only the map of ports.
+#include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,17 +27,20 @@
 
 #include "../core/peers.h"
 #include "../core/transport.h"
+#include "xdperon_counters.h"
 
 enum
 {
     SOCKET_ACTIVE_MS = 1000, // well above the 100 to 200 ms between Aeron's heartbeats and status messages
     COUNT_INTERVAL_MS = 1000,
-    COUNTER_TYPE_ID = 7880, // Aeron leaves those from 1000 to others
+    MOST_NOTICES = 100,      // of channels left to the kernel, as a driver may open them without end
+    FIRST_FREE_TYPE = 1000,  // of counters: Aeron keeps those below
     MAX_FRAME_PAYLOAD = 3400 // what fits a 4,096-byte frame with the kernel's headroom, and Aeron's MTU lengths
 };
 
 // Counters of the driver's, as its own system counters are, for AeronStat and the like to show. The network thread is
-// their only writer. Those from DAMAGED on are brought up to date once a second, as they take system calls.
+// their only writer. xdperon_counters.h tells clients that the first has the registration id 0. Those from DAMAGED on
+// are brought up to date once a second, as they take system calls.
 enum counter
 {
     SENT,
@@ -48,6 +53,7 @@ enum counter
     KERNEL_DROPS,
     STRAYS,
     INTERFACE_DROPS,
+    KERNEL_CHANNELS,
     COUNTERS
 };
 
@@ -62,6 +68,7 @@ static const char* const counter_labels[COUNTERS] = {
     "xdperon: datagrams dropped by the kernel before AF_XDP",
     "xdperon: datagrams on another queue, left to the kernel",
     "xdperon: packets dropped by the interface, of any traffic",
+    "xdperon: open channels left to the kernel",
 };
 
 // The sender's or the receiver's poller. Either may find the other's datagrams in the ring, so each one's callback is
@@ -73,16 +80,22 @@ struct owner
     void* clientd;
     int64_t bytes;
     int datagrams;
-    int kernel_channels;     // left to Aeron's UDP transport
+    int kernel_channels;     // see struct channel
     int64_t active_until_ms; // while the socket of a channel on AF_XDP is active
 };
 
-// In a transport's bindings_clientd. A transport without one is left to Aeron's UDP transport.
+// In a transport's bindings_clientd. Only the name resolver's has none: that is the conductor's, on another thread.
 struct channel
 {
-    uint16_t port; // network byte order
+    bool on_xdp;             // or left to Aeron's UDP transport, as AF_XDP cannot carry it
+    uint16_t port;           // network byte order
     int64_t active_until_ms; // its socket: see receive_from_socket
     struct owner* owner;
+    // Its counter, when it is left to the kernel: 1 while it is open. NULL without.
+    volatile int64_t* open;
+    int32_t open_id;
+    aeron_counters_manager_t* manager;
+    pthread_t conductor;
 };
 
 static struct
@@ -95,6 +108,8 @@ static struct
     int64_t now_ms;
     bool sockets_due;
     bool report; // on closing
+    int32_t counter_type;
+    int notices; // the conductor's
     struct peers peers;
     aeron_udp_channel_transport_t* by_port[65536];
     int64_t received; // in this poll, not counted yet
@@ -150,21 +165,22 @@ static int allocate_counters(aeron_counters_manager_t* manager)
 {
     for (int32_t i = 0; i < COUNTERS; ++i)
     {
-        const int32_t id = aeron_counters_manager_allocate(manager, COUNTER_TYPE_ID, (const uint8_t*)&i, sizeof(i),
+        const int32_t id = aeron_counters_manager_allocate(manager, engine.counter_type, (const uint8_t*)&i, sizeof(i),
                                                            counter_labels[i], strlen(counter_labels[i]));
         if (id < 0)
         {
             AERON_APPEND_ERR("%s", "cannot add the counters of AF_XDP");
             return -1;
         }
-        aeron_counters_manager_counter_registration_id(manager, id, id);
+        aeron_counters_manager_counter_registration_id(manager, id, i);
         aeron_counters_manager_counter_owner_id(manager, id, AERON_NULL_VALUE);
         engine.counters[i] = aeron_counters_manager_addr(manager, id);
     }
     return 0;
 }
 
-// The driver's structures are compiled in, and another release may have changed them. AERON_VERSION is the source tree's.
+// The driver's structures are compiled in, and another release may have changed them. AERON_VERSION is the source
+// tree's.
 static bool is_same_release(void)
 {
     const char* driver = aeron_driver_version_text();
@@ -191,9 +207,20 @@ static int open_engine(aeron_driver_context_t* context)
     long busy_poll;
     long generic;
     long report;
+    long counter_type;
     if (!read_number("XDPERON_QUEUE", 255, &queue) || !read_number("XDPERON_BUSY_POLL_US", 1000000, &busy_poll) ||
-        !read_number("XDPERON_GENERIC_XDP", 1, &generic) || !read_number("XDPERON_REPORT", 1, &report))
+        !read_number("XDPERON_GENERIC_XDP", 1, &generic) || !read_number("XDPERON_REPORT", 1, &report) ||
+        !read_number("XDPERON_COUNTER_TYPE", INT32_MAX - 1, &counter_type))
     {
+        return -1;
+    }
+    if (!getenv("XDPERON_COUNTER_TYPE"))
+    {
+        counter_type = XDPERON_COUNTER_TYPE;
+    }
+    if (counter_type < FIRST_FREE_TYPE)
+    {
+        AERON_SET_ERR(EINVAL, "XDPERON_COUNTER_TYPE must be at least %d: Aeron keeps those below", FIRST_FREE_TYPE);
         return -1;
     }
     options.queue = getenv("XDPERON_QUEUE") ? (int)queue : ALL_QUEUES;
@@ -218,6 +245,7 @@ static int open_engine(aeron_driver_context_t* context)
     engine.ip = options.local_ip;
     engine.now_ms = coarse_ms();
     engine.report = report;
+    engine.counter_type = (int32_t)counter_type;
     engine.xsk = xsk_open(&options);
     if (!engine.xsk)
     {
@@ -316,6 +344,12 @@ static int poller_close(aeron_udp_transport_poller_t* poller)
     return aeron_udp_transport_poller_close(poller);
 }
 
+static void count_kernel_channels(void)
+{
+    aeron_counter_set_release(engine.counters[KERNEL_CHANNELS],
+                              engine.owners[0].kernel_channels + engine.owners[1].kernel_channels);
+}
+
 static int poller_add(aeron_udp_transport_poller_t* poller, aeron_udp_channel_transport_t* transport)
 {
     if (aeron_udp_transport_poller_add(poller, transport) < 0)
@@ -327,11 +361,15 @@ static int poller_add(aeron_udp_transport_poller_t* poller, aeron_udp_channel_tr
     if (owner && channel)
     {
         channel->owner = owner;
-        engine.by_port[channel->port] = transport;
-    }
-    if (owner && !channel)
-    {
-        ++owner->kernel_channels;
+        if (channel->on_xdp)
+        {
+            engine.by_port[channel->port] = transport;
+        }
+        else
+        {
+            ++owner->kernel_channels;
+            count_kernel_channels();
+        }
     }
     return 0;
 }
@@ -340,13 +378,14 @@ static int poller_remove(aeron_udp_transport_poller_t* poller, aeron_udp_channel
 {
     struct owner* owner = find_owner(poller);
     const struct channel* channel = transport->bindings_clientd;
-    if (owner && channel && engine.by_port[channel->port] == transport)
+    if (owner && channel && channel->on_xdp && engine.by_port[channel->port] == transport)
     {
         engine.by_port[channel->port] = NULL;
     }
-    if (owner && !channel)
+    if (owner && channel && !channel->on_xdp)
     {
         --owner->kernel_channels;
+        count_kernel_channels();
     }
     return aeron_udp_transport_poller_remove(poller, transport);
 }
@@ -381,17 +420,21 @@ static int receive_from_socket(aeron_udp_channel_transport_t* transport, struct 
                                int64_t* bytes, aeron_udp_transport_recv_func_t receive, void* clientd)
 {
     struct channel* channel = transport->bindings_clientd;
-    if (channel && !engine.sockets_due && engine.now_ms >= channel->active_until_ms)
+    const bool on_xdp = channel && channel->on_xdp;
+    if (on_xdp && !engine.sockets_due && engine.now_ms >= channel->active_until_ms)
     {
         return 0;
     }
-    engine.socket_checks += channel != NULL;
+    engine.socket_checks += on_xdp;
     const int received = aeron_udp_channel_transport_recvmmsg(transport, messages, count, bytes, receive, clientd);
     if (channel && received > 0)
     {
         add_to(RECEIVED_BY_KERNEL, received);
-        channel->active_until_ms = engine.now_ms + SOCKET_ACTIVE_MS;
-        channel->owner->active_until_ms = channel->active_until_ms;
+        if (on_xdp)
+        {
+            channel->active_until_ms = engine.now_ms + SOCKET_ACTIVE_MS;
+            channel->owner->active_until_ms = channel->active_until_ms;
+        }
     }
     return received;
 }
@@ -439,6 +482,101 @@ static int poller_poll(aeron_udp_transport_poller_t* poller, struct mmsghdr* mes
     return more < 0 ? more : datagrams + more;
 }
 
+// A multicast channel's socket is itself at any address. One that sends has a second socket to receive with.
+static bool is_multicast(const aeron_udp_channel_transport_t* transport, const struct sockaddr_storage* opened_with)
+{
+    return transport->fd != transport->recv_fd ||
+           (opened_with->ss_family == AF_INET &&
+            IN_MULTICAST(ntohl(((const struct sockaddr_in*)opened_with)->sin_addr.s_addr)));
+}
+
+static const char* const reasons[] = {
+    [XDPERON_IPV6] = "IPv6",
+    [XDPERON_MULTICAST] = "multicast",
+    [XDPERON_MEDIA_TIMESTAMPS] = "media timestamps",
+    [XDPERON_OTHER_ADDRESS] = "not the interface's address",
+};
+
+// Why AF_XDP cannot carry a channel, or 0 when it can. The address is the one the socket has now, with the port the
+// kernel chose, and the interface's for a connected one.
+static enum xdperon_reason why_not(bool multicast, const aeron_udp_channel_transport_params_t* params,
+                                   const struct sockaddr_storage* local)
+{
+    if (local->ss_family == AF_INET6)
+    {
+        return XDPERON_IPV6;
+    }
+    if (multicast)
+    {
+        return XDPERON_MULTICAST;
+    }
+    if (params->is_media_timestamping)
+    {
+        return XDPERON_MEDIA_TIMESTAMPS;
+    }
+    const uint32_t ip = ((const struct sockaddr_in*)local)->sin_addr.s_addr;
+    return ip == engine.ip || ip == INADDR_ANY ? 0 : XDPERON_OTHER_ADDRESS;
+}
+
+// The channel works all the same, only slower, so this is told in the driver's output and in a counter of the channel's
+// own, which clients can read. Without room for a counter the channel is still opened.
+static void show_kernel_channel(struct channel* channel, const struct sockaddr_storage* shown,
+                                enum xdperon_reason reason, aeron_counters_manager_t* manager)
+{
+    struct sockaddr_in address4 = *(const struct sockaddr_in*)shown;
+    address4.sin_port = channel->port;
+    int64_t channel_id = xdperon_channel_id(&address4);
+    const void* ip = &address4.sin_addr;
+    if (shown->ss_family == AF_INET6)
+    {
+        ip = &((const struct sockaddr_in6*)shown)->sin6_addr;
+        channel_id = XDPERON_NO_CHANNEL_ID;
+    }
+    char address[INET6_ADDRSTRLEN] = "";
+    char label[128];
+    inet_ntop(shown->ss_family, ip, address, sizeof(address));
+    const int length = snprintf(label, sizeof(label), "xdperon: channel left to the kernel: %s port %u, %s", address,
+                                ntohs(channel->port), reasons[reason]);
+
+    const struct xdperon_channel_key key = { .port = ntohs(channel->port), .reason = reason };
+    const int32_t id = aeron_counters_manager_allocate(manager, engine.counter_type + 1, (const uint8_t*)&key,
+                                                       sizeof(key), label, (size_t)length);
+    if (id < 0)
+    {
+        aeron_err_clear();
+    }
+    else
+    {
+        aeron_counters_manager_counter_registration_id(manager, id, channel_id);
+        aeron_counters_manager_counter_owner_id(manager, id, AERON_NULL_VALUE);
+        channel->open = aeron_counters_manager_addr(manager, id);
+        aeron_counter_set_release(channel->open, 1);
+        channel->open_id = id;
+        channel->manager = manager;
+        channel->conductor = pthread_self();
+    }
+
+    if (engine.notices < MOST_NOTICES)
+    {
+        printf("%s\n%s", label, ++engine.notices == MOST_NOTICES ? "xdperon: more are only in the counters\n" : "");
+        fflush(stdout);
+    }
+}
+
+// Aeron may close a channel on the network's thread when something fails, and only the conductor may free a counter. It
+// then stays, at 0.
+static void hide_kernel_channel(const struct channel* channel)
+{
+    if (channel->open)
+    {
+        aeron_counter_set_release(channel->open, 0);
+        if (pthread_equal(channel->conductor, pthread_self()))
+        {
+            aeron_counters_manager_free(channel->manager, channel->open_id);
+        }
+    }
+}
+
 static int channel_init(aeron_udp_channel_transport_t* transport, struct sockaddr_storage* bind_address,
                         struct sockaddr_storage* multicast_interface, struct sockaddr_storage* connect_address,
                         aeron_udp_channel_transport_params_t* params, aeron_driver_context_t* context,
@@ -450,29 +588,37 @@ static int channel_init(aeron_udp_channel_transport_t* transport, struct sockadd
         return -1;
     }
 
-    // The address the socket has now, with the port the kernel chose, and the interface's for a connected one.
-    struct sockaddr_in local = { 0 };
-    socklen_t length = sizeof(local);
-    if (affinity == AERON_UDP_CHANNEL_TRANSPORT_AFFINITY_CONDUCTOR || !engine.xsk ||
-        bind_address->ss_family != AF_INET || params->is_media_timestamping ||
-        getsockname(transport->recv_fd, (struct sockaddr*)&local, &length) < 0 ||
-        (local.sin_addr.s_addr != engine.ip && local.sin_addr.s_addr != INADDR_ANY) ||
-        transport->fd != transport->recv_fd ||
-        IN_MULTICAST(ntohl(((struct sockaddr_in*)bind_address)->sin_addr.s_addr)))
+    if (affinity == AERON_UDP_CHANNEL_TRANSPORT_AFFINITY_CONDUCTOR || !engine.xsk)
     {
         return 0;
     }
 
+    struct sockaddr_storage local = { 0 };
+    socklen_t length = sizeof(local);
+    if (getsockname(transport->recv_fd, (struct sockaddr*)&local, &length) < 0)
+    {
+        AERON_SET_ERR(errno, "%s", "cannot tell a channel's address");
+        aeron_udp_channel_transport_close(transport);
+        return -1;
+    }
+    const uint16_t port = ((struct sockaddr_in*)&local)->sin_port; // where IPv6 has it too
+    const bool multicast = is_multicast(transport, bind_address);
+    const enum xdperon_reason reason = why_not(multicast, params, &local);
     struct channel* channel = calloc(1, sizeof(*channel));
-    if (!channel || !xsk_add_port(engine.xsk, local.sin_port))
+    if (!channel || (!reason && !xsk_add_port(engine.xsk, port)))
     {
         AERON_SET_ERR(channel ? EIO : ENOMEM, "%s", channel ? xsk_error() : "out of memory");
         free(channel);
         aeron_udp_channel_transport_close(transport);
         return -1;
     }
-    channel->port = local.sin_port;
+    channel->on_xdp = !reason;
+    channel->port = port;
     transport->bindings_clientd = channel;
+    if (reason)
+    {
+        show_kernel_channel(channel, multicast ? bind_address : &local, reason, context->counters_manager);
+    }
     return 0;
 }
 
@@ -481,10 +627,11 @@ static int channel_close(aeron_udp_channel_transport_t* transport)
     struct channel* channel = transport->bindings_clientd;
     if (channel && transport->fd != -1)
     {
-        if (engine.xsk)
+        if (engine.xsk && channel->on_xdp)
         {
             xsk_remove_port(engine.xsk, channel->port);
         }
+        hide_kernel_channel(channel);
         free(channel);
         transport->bindings_clientd = NULL;
     }
@@ -497,7 +644,7 @@ static int channel_send(aeron_udp_channel_data_paths_t* data_paths, aeron_udp_ch
     const struct channel* channel = transport->bindings_clientd;
     const struct sockaddr_in* to =
         (const struct sockaddr_in*)(transport->connected_address ? transport->connected_address : address);
-    const uint8_t* mac = channel && to->sin_family == AF_INET
+    const uint8_t* mac = channel && channel->on_xdp && to->sin_family == AF_INET
                              ? peers_find(&engine.peers, to->sin_addr.s_addr, engine.now_ms)
                              : NULL;
     for (size_t i = 0; mac && i < count; ++i)

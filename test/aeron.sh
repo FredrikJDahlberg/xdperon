@@ -3,7 +3,7 @@
 # bridge: over AF_XDP, over UDP, and mixed. It checks that messages get through, that AF_XDP carried them, and that
 # nothing is left behind; this network's speed says nothing about a real one's. Needs root.
 # DRIVER_ENV="NAME=value ..." reaches the drivers. MISMATCHED=<library> is one built for another release of Aeron, for
-# "others" to see it refused.
+# "others" to see it refused, and KERNEL_CHANNELS=<build/kernel-channels> the example, for "others" to try it.
 #
 #   ping      round trips, by every mix of transports
 #   stream    one way, as fast as it goes
@@ -215,7 +215,60 @@ loopback() {
     kill -INT "${process}"
     wait "${process}" || true
     stop_driver a
+    grep -q "channel left to the kernel: 127.0.0.1 port 20123, not the interface's address$" "${OUT}/driver-a" ||
+        fail "loopback: the driver did not say so"
     printf '%-24s passed\n' "loopback"
+}
+
+# example <exit status> <output> <variable> [arguments...], of driver b
+example() {
+    local expected="$1" output="$2" variable="$3" status=0
+    shift 3
+    [[ -n "${KERNEL_CHANNELS:-}" ]] || return 0
+    env "${variable}" "${KERNEL_CHANNELS}" "/dev/shm/${ID}/b" "$@" >"${OUT}/example" 2>&1 || status=$?
+    ((status == expected)) || fail "example, ${variable} $*: ${status}"
+    grep -q "${output}" "${OUT}/example" || [[ -z "${output}" && ! -s "${OUT}/example" ]] ||
+        fail "example, ${variable} $*: output"
+}
+
+# AF_XDP cannot carry it, and the driver must say so in its log and its counters.
+multicast() {
+    rm -f "${OUT}"/*
+    start_driver a xdp
+    start_driver b xdp XDPERON_COUNTER_TYPE=9000
+    local ping='aeron:udp?endpoint=224.20.30.39:20123|interface=10.98.0.0/24' side process
+    local left="channel left to the kernel"
+    local pong='aeron:udp?endpoint=224.20.30.41:20124|interface=10.98.0.0/24'
+    [[ "$(shown a "open channels left to the kernel")" == 0 ]] || fail "multicast: channels before there are any"
+    (in_space b "${BINARIES}/cpong" -c "${ping}" -C "${pong}") >"${OUT}/pong" 2>&1 &
+    process=$!
+    (in_space a timeout 20 "${BINARIES}/cping" -c "${ping}" -C "${pong}" -m 1000 -w 10) >"${OUT}/ping" 2>&1 ||
+        fail "multicast: ping"
+    at_least b 2 "open channels left to the kernel"
+    for side in a b; do
+        at_least "${side}" 1000 "datagrams sent by the kernel"
+        at_least "${side}" 1000 "datagrams received by the kernel"
+    done
+    grep -q "${left}: 224.20.30.39 port 20123, multicast$" "${OUT}/driver-b" ||
+        fail "multicast: driver b did not say so"
+    at_least b 1 "${left}: 224.20.30.39 port 20123, multicast"
+    example 1 "^port 20123, reason 2: xdperon: ${left}: 224.20.30.39 " XDPERON_COUNTER_TYPE=9000
+    example 1 "^left to the kernel" XDPERON_COUNTER_TYPE=9000 224.20.30.39 20123
+    example 0 "^not left" XDPERON_COUNTER_TYPE=9000 224.20.30.39 20125
+    example 2 "no counters of xdperon's with type 7880" XDPERON_COUNTER_TYPE=7880
+    kill -INT "${process}"
+    wait "${process}" || true
+    for _ in $(seq 100); do
+        [[ "$(shown b "open channels left to the kernel")" != 0 ]] || break
+        sleep 0.2
+    done
+    [[ "$(shown b "open channels left to the kernel")" == 0 ]] || fail "multicast: closed channels are counted"
+    sleep 1 # the conductor frees them after the network's thread has let go
+    [[ -z "$(shown b "${left}: 224.20.30.39 port 20123, multicast")" ]] || fail "multicast: a closed channel is shown"
+    example 0 "" XDPERON_COUNTER_TYPE=9000
+    stop_driver a
+    stop_driver b
+    printf '%-24s passed\n' "multicast"
 }
 
 # This host's own address is not AF_XDP's to carry either, but its channels are bound to the interface that is.
@@ -434,12 +487,14 @@ run() {
     others)
         restart
         loopback
+        multicast
         own_address
         refused "dedicated threads" "one thread" XDPERON_INTERFACE=veth-a AERON_THREADING_MODE=DEDICATED
         refused "no interface" "XDPERON_INTERFACE must" X=1
         refused "unknown interface" "nosuch0" XDPERON_INTERFACE=nosuch0
         refused "bad queue" "XDPERON_QUEUE must" XDPERON_INTERFACE=veth-a XDPERON_QUEUE=x
         refused "bad report" "XDPERON_REPORT must" XDPERON_INTERFACE=veth-a XDPERON_REPORT=yes
+        refused "Aeron's counter type" "at least 1000" XDPERON_INTERFACE=veth-a XDPERON_COUNTER_TYPE=999
         [[ -z "${MISMATCHED:-}" ]] ||
             refused "another release" "built for Aeron 0.0.0" XDPERON_INTERFACE=veth-a \
                 "AERON_DRIVER_DYNAMIC_LIBRARIES=$(realpath "${MISMATCHED}")"
