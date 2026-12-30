@@ -2,7 +2,8 @@
 # Runs Aeron's own samples and test/content.c between two unchanged media drivers, in network namespaces joined by a
 # bridge: over AF_XDP, over UDP, and mixed. It checks that messages get through, that AF_XDP carried them, and that
 # nothing is left behind; this network's speed says nothing about a real one's. Needs root.
-# DRIVER_ENV="NAME=value ..." reaches the drivers.
+# DRIVER_ENV="NAME=value ..." reaches the drivers. MISMATCHED=<library> is one built for another release of Aeron, for
+# "others" to see it refused.
 #
 #   ping      round trips, by every mix of transports
 #   stream    one way, as fast as it goes
@@ -439,6 +440,9 @@ run() {
         refused "unknown interface" "nosuch0" XDPERON_INTERFACE=nosuch0
         refused "bad queue" "XDPERON_QUEUE must" XDPERON_INTERFACE=veth-a XDPERON_QUEUE=x
         refused "bad report" "XDPERON_REPORT must" XDPERON_INTERFACE=veth-a XDPERON_REPORT=yes
+        [[ -z "${MISMATCHED:-}" ]] ||
+            refused "another release" "built for Aeron 0.0.0" XDPERON_INTERFACE=veth-a \
+                "AERON_DRIVER_DYNAMIC_LIBRARIES=$(realpath "${MISMATCHED}")"
         ;;
     contents)
         harm_network
