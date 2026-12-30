@@ -112,7 +112,8 @@ cc -I core program.c build/libxdperon.a -lxdp -lbpf
 ```
 
 - **It carries datagrams and no more**: nothing is sent again, put in order or slowed down for the receiver.
-- **One thread polls and sends.** Only adding and removing ports is safe from others.
+- **One thread polls and sends.** Only adding and removing ports is safe from others. Which core it runs on is the
+  program's to choose.
 - **One `xsk_open` for each interface**, as each attaches its own XDP program. It receives on one queue, or on all with
   `ALL_QUEUES`, and sends on the first.
 - **The caller finds MAC addresses**, with `resolve_mac` or by learning them from what arrives, as `core/peers.h` does.
@@ -166,6 +167,8 @@ second's update costs the thread about half a microsecond.
   moves to another host.
 - **The sender and receiver must share a thread**, as they share the AF_XDP sockets. The threading mode `DEDICATED` is
   refused.
+- **Pin the network thread to a core of its own**, away from those that take the interface's interrupts, as xdperon pins
+  nothing: with `AERON_SENDER_CPU_AFFINITY=<core>`, or with `taskset` once the driver runs.
 - **A channel's socket is looked at every few milliseconds**, as each look is a system call, and on every pass while it
   has something to give. So the first datagram that comes that way may wait: one from this host to its own address, or
   one that arrives on another queue than `XDPERON_QUEUE`.
@@ -216,10 +219,11 @@ interface for the test avoids that; give it a subnet of its own, or Linux may se
    default is 9,001: `sudo ip link set ens6 mtu 1500`.
 2. **Queues.** xdperon receives on all of the interface's queues, 16 at the most, with one thread. Each takes 8 MB and a
    little time in every poll, or a system call with `--busy-poll`, so give the interface no more than its other traffic
-   needs: `sudo ethtool -L ens6 combined 2`. Everything here was measured with one, and several are tried only on
-   virtual links. ENA takes an XDP program only with at most half of the queues that it can have. To use one of several,
-   name it with `--queue` and steer the port there with `ethtool -N`, which ENA supports from Nitro v5 on. When
-   datagrams arrive on a queue without a socket, the counters printed at the end name it.
+   needs: `sudo ethtool -L ens6 combined 1` is the fastest. With two, p50 over Aeron was 1 to 2 µs higher, as
+   [measured](doc/measurements.md#aeron-receiving-on-two-queues). ENA's older drivers take an XDP program only with at
+   most half of the queues that the interface can have; 3.0.0 takes it with all 16. To use one of several, name it with
+   `--queue` and steer the port there with `ethtool -N`, which ENA supports from Nitro v5 on. When datagrams arrive on
+   a queue without a socket, the counters printed at the end name it.
 3. **Zero-copy.** Amazon's own ENA driver has it, re-enabled in 2.13.0. The one in Ubuntu's 7.0.0-1021-aws
    kernel does not. `ethtool -i ens6` shows the version, and `--copy off` tells for certain. `up` builds and loads
    Amazon's when `ENA_DRIVER` names a release and its commit. Loading it brings the MTU back to 9,001.
@@ -234,8 +238,8 @@ runs to make are in [`doc/measurements.md`](doc/measurements.md#the-comparison).
 For `xdperon-ping`: IPv4 without options, one peer on the same subnet (or `--peer-mac` with the gateway's address), and
 payloads of 24 to 1,458 bytes.
 
-Not tested: several queues on a real network card, network cards other than ENA, and more than three hosts on a real
-network.
+Not tested: more than two queues under load on a real network card, network cards other than ENA, and more than three
+hosts on a real network.
 
 ## License
 

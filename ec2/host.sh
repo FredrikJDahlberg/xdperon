@@ -70,14 +70,14 @@ setup() {
 
 # The interface's settings for a configuration, set before every run so that none carries over.
 configure() {
-    local usecs_rx usecs_tx adaptive defer=0 flush=0 busy_read=0
+    local usecs_rx usecs_tx adaptive defer=0 flush=0 busy_read=0 queues=1
     usecs_rx="$(awk '/^rx-usecs:/ {print $2}' /run/xdperon-coalescing)"
     usecs_tx="$(awk '/^tx-usecs:/ {print $2}' /run/xdperon-coalescing)"
     adaptive="$(awk '/^Adaptive RX:/ {print $3}' /run/xdperon-coalescing)"
     case "$1" in
         udp) ;;
-        udp-tuned | udp-poll | xdp | xdp-poll | xdp-copy | aeron-udp | aeron-dedicated | aeron-xdp | \
-            aeron-xdp-base)
+        udp-tuned | udp-poll | xdp | xdp-2q | xdp-poll | xdp-copy | aeron-udp | aeron-dedicated | aeron-xdp | \
+            aeron-xdp-2q | aeron-xdp-base)
             usecs_rx=0 usecs_tx=0 adaptive=off
             ;;
         udp-read | aeron-read | aeron-dedicated-read)
@@ -92,6 +92,10 @@ configure() {
         # Lets the polling thread keep the interrupts off, as the kernel's documentation of busy polling advises.
         defer=2 flush=200000
     fi
+    [[ "$1" != *-2q ]] || queues=2
+    # Only when needed, as it resets the link, and first, as it resets other settings too.
+    [[ "$(ethtool -l "${INTERFACE}" | awk '/^Combined:/ {now = $2} END {print now}')" == "${queues}" ]] ||
+        ethtool -L "${INTERFACE}" combined "${queues}"
     # The network configuration may have set it back to 9001, too large for XDP. Only when needed: it resets the link.
     [[ "$(<"/sys/class/net/${INTERFACE}/mtu")" == 1500 ]] || ip link set "${INTERFACE}" mtu 1500
     # ethtool fails when nothing changes.
@@ -109,7 +113,7 @@ options() {
     case "$1" in
         udp | udp-tuned | udp-read) echo "--transport udp" ;;
         udp-poll) echo "--transport udp --busy-poll 50" ;;
-        xdp) echo "--transport xdp" ;;
+        xdp | xdp-2q) echo "--transport xdp" ;;
         xdp-poll) echo "--transport xdp --busy-poll 50" ;;
         xdp-copy) echo "--transport xdp --copy on" ;;
     esac
@@ -197,8 +201,8 @@ aeron-driver() {
     local settings=()
     case "${config}" in
         aeron-dedicated*) mode=DEDICATED ;;
-        aeron-xdp | aeron-xdp-base)
-            [[ "${config}" == aeron-xdp ]] || tree="${PWD}/base"
+        aeron-xdp | aeron-xdp-2q | aeron-xdp-base)
+            [[ "${config}" != aeron-xdp-base ]] || tree="${PWD}/base"
             settings=("AERON_DRIVER_DYNAMIC_LIBRARIES=${tree}/build/libxdperon_aeron.so"
                 AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_MEDIA=xdperon_transport "XDPERON_INTERFACE=${INTERFACE}"
                 "XDPERON_COPY=${XDPERON_COPY:-off}" XDPERON_REPORT=1)
