@@ -40,7 +40,8 @@ enum
     BATCH = 64,
     BIND_ATTEMPTS = 40, // 50 ms apart
     DROP_FILES = 3,
-    IP_AND_UDP_LENGTH = 28
+    IP_AND_UDP_LENGTH = 28,
+    ETHERNET_MTU = 1500
 };
 
 // The compiled XDP program, so the binary needs no other file. The symbols are global because arm64's linker gives
@@ -447,7 +448,8 @@ static void xsk_close(struct transport* base)
 
 // Attaches through a link, which the kernel removes with the process however it ends. An XDP program already on the
 // interface is left alone and makes this fail.
-static bool attach_program(struct xsk_transport* self, const struct transport_options* options, int interface)
+static bool attach_program(struct xsk_transport* self, const struct transport_options* options, int interface,
+                           size_t mtu)
 {
     self->program = bpf_object__open_mem(xdp_object, (size_t)(xdp_object_end - xdp_object), NULL);
     if (!self->program || bpf_object__load(self->program))
@@ -470,6 +472,12 @@ static bool attach_program(struct xsk_transport* self, const struct transport_op
                 .flags = options->generic_xdp ? XDP_FLAGS_SKB_MODE : XDP_FLAGS_DRV_MODE);
     const int program = bpf_program__fd(bpf_object__find_program_by_name(self->program, "xdperon"));
     self->link = bpf_link_create(program, interface, BPF_XDP, &link_options);
+    if (self->link < 0 && mtu > ETHERNET_MTU && errno != EBUSY && errno != EPERM)
+    {
+        return failed("cannot attach the XDP program to %s: %s (its MTU is %zu, and drivers take about 3,500 at the "
+                      "most, or less: try 1500. The kernel log may say more)",
+                      options->interface, strerror(errno), mtu);
+    }
     if (self->link < 0)
     {
         return failed("cannot attach the XDP program to %s: %s%s", options->interface, strerror(errno),
@@ -635,7 +643,7 @@ static bool open_sockets(struct xsk_transport* self, const struct transport_opti
     }
 
     // Some drivers accept a zero-copy socket only once a program is attached.
-    if (!attach_program(self, options, (int)if_nametoindex(options->interface)))
+    if (!attach_program(self, options, (int)if_nametoindex(options->interface), mtu))
     {
         return false;
     }
