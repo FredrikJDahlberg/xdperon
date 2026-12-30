@@ -196,6 +196,7 @@ restart() {
     done
     stop_driver a
     carried_by_xdp a
+    ip -n "${A}" neigh flush dev veth-a # or the next test's datagrams go to the old address for up to a minute
     printf '%-24s passed\n' "restart of the peer"
 }
 
@@ -260,9 +261,15 @@ contents() {
 }
 
 # The bridge does the harm, as AF_XDP's sends pass a host's own queueing by. Of the packets that are held back a
-# millisecond, those behind overtake them. "corrupt" changes one bit.
+# millisecond, those behind overtake them. "corrupt" changes one bit. ARP has no checksum, so the hosts are told each
+# other's address: a damaged one would stop everything for a while.
+mac_of() { # <a|b>
+    ip netns exec "${ID}$1" cat "/sys/class/net/veth-$1/address"
+}
 harm_network() {
     local port
+    ip -n "${A}" neigh replace 10.98.0.2 lladdr "$(mac_of b)" dev veth-a nud permanent
+    ip -n "${B}" neigh replace 10.98.0.1 lladdr "$(mac_of a)" dev veth-b nud permanent
     for port in to-a to-b; do
         ip netns exec "${NETWORK}" tc qdisc replace dev "${port}" root netem limit 100000 \
             loss 1% duplicate 1% corrupt 1% delay 1ms reorder 90% || fail "netem"
@@ -273,6 +280,8 @@ heal_network() {
     for port in to-a to-b; do
         ip netns exec "${NETWORK}" tc qdisc del dev "${port}" root
     done
+    ip -n "${A}" neigh del 10.98.0.2 dev veth-a
+    ip -n "${B}" neigh del 10.98.0.1 dev veth-b
 }
 noticed_damage() {
     grep -q '^xsk: dropped [1-9][0-9]* datagrams with a wrong checksum' "${OUT}/driver-$1" ||
