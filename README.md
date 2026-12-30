@@ -71,6 +71,11 @@ holds. One that is already on the interface is left alone, and makes the start f
 capabilities for it. `--generic-xdp` attaches it above the interface's driver, for a driver without XDP; that is slower
 on a real network card.
 
+**The host's firewall does not see this traffic.** What AF_XDP receives and sends passes by iptables, nftables and
+`tcpdump`, so a rule that drops a port does nothing for one that xdperon has opened. Restrict it outside the host, as
+with EC2's security groups. What the kernel still carries, such as Aeron's first datagrams to a peer, is filtered as
+usual: a rule may stop those alone.
+
 ## Building and testing
 
 `make check` works from any host with docker. It builds in an Ubuntu 24.04 container and runs every mix of transports
