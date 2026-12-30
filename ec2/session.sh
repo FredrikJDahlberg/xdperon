@@ -17,6 +17,8 @@
 #   AERON="1.54.4 ae882895af221bb397874f70c426fd7d73977399"   a release and commit of Aeron to build at `up`
 #   AERON_CONFIGS="aeron-udp aeron-read aeron-dedicated aeron-dedicated-read aeron-xdp"  STREAM=20000000 (0 for none)
 #   LIMITS="aeron-xdp:4000000:100000 aeron-udp:800000:40000"   configuration, first rate, step   CLIMBS=3
+#   CONTENTS_CONFIGS="aeron-xdp"
+#   The configurations xdp-2q and aeron-xdp-2q give the interface two queues; all others have one.
 #   BASE=<commit>      builds that version of the transport too, at `up`, for the configuration aeron-xdp-base
 set -euo pipefail
 
@@ -34,6 +36,7 @@ STREAM="${STREAM:-20000000}"
 LIMITS="${LIMITS:-aeron-xdp:4000000:100000 aeron-udp:800000:40000}"
 CLIMBS="${CLIMBS:-3}"
 CONTENTS="${CONTENTS:-20000000}"
+CONTENTS_CONFIGS="${CONTENTS_CONFIGS:-aeron-xdp}"
 
 NAME=xdperon
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -335,10 +338,18 @@ content_one() {
 
 contents() {
     load_state
-    local file host
-    file="${WORK}/contents-$(date -u +%Y%m%dT%H%M%SZ).txt"
+    local config
+    for config in ${CONTENTS_CONFIGS}; do
+        contents_of "${config}"
+    done
+}
+
+contents_of() { # contents_of <config>
+    local file host queue
+    file="${WORK}/contents-$1-$(date -u +%Y%m%dT%H%M%SZ).txt"
+    echo "$1:"
     echo "# ${TYPE} ${AZ} ${VERSIONS:-}" >"${file}"
-    both "aeron-driver aeron-xdp" >>"${file}" 2>&1 || die "no driver: see ${file}"
+    both "aeron-driver $1" >>"${file}" 2>&1 || die "no driver: see ${file}"
     #            from            to              its address  name            port stream rounds messages bytes
     content_one "${PING_HOST}" "${PONG_HOST}" "${PONG_IP}" "small there" 20130 3000 1 "${CONTENTS}" 100
     content_one "${PONG_HOST}" "${PING_HOST}" "${PING_IP}" "small back" 20130 3000 1 "${CONTENTS}" 100
@@ -352,6 +363,11 @@ contents() {
     done
     both aeron-stop >>"${file}" 2>&1 || true
     [[ -z "${failed}" ]] || die "the counters are not as they should be: ${file}"
+    grep '^xdp: .* arrived on queue' "${file}"
+    # Each channel's flow goes to one of the queues, and there were many channels.
+    [[ "$1" != *-2q ]] || for queue in 0 1; do
+        grep -qE "^xdp: [1-9][0-9]* datagrams arrived on queue ${queue}$" "${file}" || die "nothing on queue ${queue}"
+    done
     echo "results: ${file}"
 }
 
@@ -388,5 +404,5 @@ down() {
 
 case "${1:-}" in
     plan | up | run | aeron | limit | contents | down) "$1" ;;
-    *) sed -n '2,22s/^# \{0,1\}//p' "$0" && exit 2 ;;
+    *) sed -n '2,24s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac

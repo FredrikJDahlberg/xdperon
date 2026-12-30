@@ -12,12 +12,15 @@
 
 #define MAX_PAYLOAD 1458 // a 1,500-byte Ethernet frame, less the headers
 
+#define ALL_QUEUES (-1)   // receives on every queue of the interface, and sends on the first
+#define XSK_MAX_QUEUES 16 // for ALL_QUEUES: each adds 8 MB and a little to every poll
+
 struct transport_options
 {
     const char* interface;
     uint32_t local_ip;   // network byte order
     uint16_t local_port; // network byte order
-    uint32_t queue;
+    int queue; // of the interface, or ALL_QUEUES
     int busy_poll_us; // 0 leaves receive processing to interrupts
     bool generic_xdp; // the kernel's slow XDP path, for drivers without XDP
     enum
@@ -59,13 +62,14 @@ bool xsk_queue(struct transport* self, uint16_t from_port, const struct packet_a
                size_t length);
 void xsk_flush(struct transport* self);
 
-// Totals since the socket was opened. The first two cost nothing to read, the others a system call each.
+// Totals since the socket was opened. The first two cost nothing to read, the strays a system call, and what the kernel
+// dropped one for each queue.
 struct xsk_counts
 {
     uint64_t damaged; // received with a wrong checksum
     uint64_t full;    // times that a datagram found no send buffer
     uint64_t dropped; // by the kernel, on their way to the socket
-    uint64_t strays;  // left to the kernel, as they came on another queue
+    uint64_t strays;  // left to the kernel, as they came on a queue without a socket
 };
 void xsk_count(struct transport* self, struct xsk_counts* counts);
 

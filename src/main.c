@@ -231,7 +231,7 @@ static void usage(FILE* out)
           "  --transport udp|xdp   the kernel's socket or AF_XDP (default udp)\n"
           "  --interface NAME      network interface\n"
           "  --port N              this side's UDP port (default 40100 for pong, 40101 for ping)\n"
-          "  --queue N             xdp: the receive queue to bind to (default 0)\n"
+          "  --queue N             xdp: use one queue of the interface (default: receive on all)\n"
           "  --copy auto|on|off    xdp: off requires zero-copy (default auto)\n"
           "  --generic-xdp         xdp: for drivers without XDP; slow\n"
           "  --busy-poll USEC      poll the driver from this thread instead of waiting for interrupts\n"
@@ -332,7 +332,11 @@ static struct arguments parse_arguments(int argc, char** argv)
                                              { "size", required_argument, NULL, 'z' },
                                              { "help", no_argument, NULL, 'h' },
                                              { 0 } };
-    struct arguments arguments = { .peer.port = htons(40100), .seconds = 10, .warmup_seconds = 2, .size = 100 };
+    struct arguments arguments = { .transport.queue = ALL_QUEUES,
+                                   .peer.port = htons(40100),
+                                   .seconds = 10,
+                                   .warmup_seconds = 2,
+                                   .size = 100 };
     int option;
     while ((option = getopt_long(argc, argv, "h", options, NULL)) != -1)
     {
@@ -352,7 +356,7 @@ static struct arguments parse_arguments(int argc, char** argv)
                 arguments.transport.local_port = htons((uint16_t)number("port", optarg, 1, 65535));
                 break;
             case 'q':
-                arguments.transport.queue = (uint32_t)number("queue", optarg, 0, 255);
+                arguments.transport.queue = (int)number("queue", optarg, 0, 255);
                 break;
             case 'c':
                 arguments.transport.copy = strcmp(optarg, "on") == 0    ? COPY_FORCE

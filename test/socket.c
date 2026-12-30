@@ -27,7 +27,8 @@ enum
 {
     MOST_BYTES = 1472, // a 1,500-byte MTU, less the IP and UDP headers
     SEND_BUFFERS = 2048,
-    ROUNDS = 40
+    ROUNDS = 40,
+    QUEUES = 4 // of the interfaces that namespaces.sh makes for "queues"
 };
 
 struct side
@@ -118,28 +119,70 @@ static void too_long(struct side* sender, const struct side* receiver)
     CHECK(!sender->transport->send(sender->transport, &receiver->address, payload, sizeof(payload)), "sent");
 }
 
-static void open_side(struct side* side, const char* interface, const char* ip, uint8_t mac, bool generic)
+static void open_side(struct side* side, const char* interface, const char* ip, uint8_t mac, int queue, bool generic)
 {
     side->address = (struct packet_address){ { 2, 0, 0, 0, 0, mac }, inet_addr(ip), htons(40100) };
     side->fixed_length = SIZE_MAX;
     side->transport = xsk_open(&(struct transport_options){ .interface = interface,
                                                             .local_ip = side->address.ip,
                                                             .local_port = side->address.port,
+                                                            .queue = queue,
                                                             .generic_xdp = generic });
     CHECK(side->transport, "%s: %s", interface, xsk_error());
 }
 
+static void check_counts(const struct side* side, uint64_t full)
+{
+    struct xsk_counts counts;
+    xsk_count(side->transport, &counts);
+    CHECK(counts.full == full && counts.damaged == 0 && counts.dropped == 0 && counts.strays == 0,
+          "%llu full, %llu damaged, %llu dropped, %llu strays", (unsigned long long)counts.full,
+          (unsigned long long)counts.damaged, (unsigned long long)counts.dropped, (unsigned long long)counts.strays);
+}
+
+// What a veth interface sends on one queue arrives on the same one at the other end. One side receives on all of them,
+// while the other sends on each in turn.
+static void every_queue(const char* interface, const char* other_end)
+{
+    struct side a = { 0 };
+    struct side b = { 0 };
+    open_side(&b, other_end, "10.96.0.2", 2, ALL_QUEUES, false);
+    for (int queue = 0; queue < QUEUES; ++queue)
+    {
+        open_side(&a, interface, "10.96.0.1", 1, queue, false);
+        every_length(&a, &b);
+        for (int round = 0; round < ROUNDS; ++round)
+        {
+            fill(&a, &b);
+        }
+        check_counts(&a, ROUNDS);
+        a.transport->close(a.transport);
+    }
+    check_counts(&b, 0);
+    b.transport->report(b.transport);
+    b.transport->close(b.transport);
+    printf("%llu datagrams compared\n", (unsigned long long)a.received);
+}
+
 int main(int count, char** arguments)
 {
-    if (count != 3 && count != 4)
+    const char* mode = count == 4 ? arguments[3] : "";
+    const bool generic = strcmp(mode, "generic") == 0;
+    const bool queues = strcmp(mode, "queues") == 0;
+    if (count < 3 || count > 4 || (count == 4 && !generic && !queues))
     {
-        fputs("usage: socket <interface> <the interface at its other end> [generic]\n", stderr);
+        fputs("usage: socket <interface> <the interface at its other end> [generic|queues]\n", stderr);
         return 2;
+    }
+    if (queues)
+    {
+        every_queue(arguments[1], arguments[2]);
+        return 0;
     }
     struct side a = { 0 };
     struct side b = { 0 };
-    open_side(&a, arguments[1], "10.96.0.1", 1, count == 4);
-    open_side(&b, arguments[2], "10.96.0.2", 2, count == 4);
+    open_side(&a, arguments[1], "10.96.0.1", 1, 0, generic);
+    open_side(&b, arguments[2], "10.96.0.2", 2, 0, generic);
     every_length(&a, &b);
     every_length(&b, &a);
     too_long(&a, &b);
@@ -149,11 +192,7 @@ int main(int count, char** arguments)
         fill(&a, &b);
         fill(&b, &a);
     }
-    struct xsk_counts counts;
-    xsk_count(a.transport, &counts);
-    CHECK(counts.full == ROUNDS && counts.damaged == 0 && counts.dropped == 0 && counts.strays == 0,
-          "%llu full, %llu damaged, %llu dropped, %llu strays", (unsigned long long)counts.full,
-          (unsigned long long)counts.damaged, (unsigned long long)counts.dropped, (unsigned long long)counts.strays);
+    check_counts(&a, ROUNDS);
     a.transport->close(a.transport);
     b.transport->close(b.transport);
     printf("%llu datagrams compared\n", (unsigned long long)(a.received + b.received));

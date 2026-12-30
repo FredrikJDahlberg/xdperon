@@ -6,7 +6,7 @@
 // learned from what it sends, so there is no address resolution here: the first datagrams go through the kernel, which
 // does it, and the answers bring the address.
 //
-// The sender and the receiver share one AF_XDP socket, whose rings are for one thread. So the driver must run both on
+// The sender and the receiver share the AF_XDP sockets, whose rings are for one thread. So the driver must run both on
 // the same one: its threading mode SHARED_NETWORK, SHARED or INVOKER. The conductor opens and closes channels on a
 // thread of its own and touches only the map of ports.
 #include <errno.h>
@@ -181,7 +181,7 @@ static int open_engine(aeron_driver_context_t* context)
     {
         return -1;
     }
-    options.queue = (uint32_t)queue;
+    options.queue = getenv("XDPERON_QUEUE") ? (int)queue : ALL_QUEUES;
     options.busy_poll_us = (int)busy_poll;
     options.generic_xdp = generic;
 
@@ -369,9 +369,9 @@ static void on_datagram(void* context, const struct packet_address* from, const 
 }
 
 // Called by Aeron's poller for each channel. One on AF_XDP gets little through its socket: what comes from this host
-// itself, on another queue or in fragments. A look costs a system call, so there is one at each tick of the coarse
-// clock, every few milliseconds, and on every pass only for a while after the socket had something. Aeron's heartbeats
-// keep it so for as long as a stream uses it.
+// itself, on a queue without an AF_XDP socket or in fragments. A look costs a system call, so there is one at each tick
+// of the coarse clock, every few milliseconds, and on every pass only for a while after the socket had something.
+// Aeron's heartbeats keep it so for as long as a stream uses it.
 static int receive_from_socket(aeron_udp_channel_transport_t* transport, struct mmsghdr* messages, size_t count,
                                int64_t* bytes, aeron_udp_transport_recv_func_t receive, void* clientd)
 {

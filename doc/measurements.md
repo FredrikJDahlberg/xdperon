@@ -122,6 +122,38 @@ AF_XDP, and none was damaged, dropped or on another queue.
 
 `ec2/session.sh aeron`, `limit` and `contents` made these.
 
+## Aeron, receiving on two queues
+
+30 December 2026, two other c6in.8xlarge in eu-north-1a, set up as in the section above. *Before* is `main` at one
+queue, the others are `f7dd99c`, which receives on all the queues that the interface has. Round trips in µs, medians of
+ten runs with the range of p50. No message was lost.
+
+| | 100k a second: p50 | p99 | p99.9 | 800k a second: p50 | p99 | p99.9 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Before | 19.3 (19.2–20.2) | 32.6 | 63 | 24.1 (24.0–26.4) | 43.0 | 196 |
+| Now, one queue | 19.4 (19.2–19.9) | 30.3 | 62 | 24.3 (23.8–30.3) | 44.0 | 227 |
+| Now, two queues | 21.0 (20.3–21.7) | 32.6 | 68 | 25.4 (23.9–25.6) | 42.6 | 155 |
+
+**The second queue costs latency when messages arrive on it**, not by being there. At 800k, p50 was 23.9–24.1 in the
+four runs where the busier direction arrived on queue 0, and 25.4–25.6 in the six where it arrived on queue 1. Moving
+queue 1's interrupt to another core, or to queue 0's, did not change that.
+
+The probable reason is that xdperon sends on queue 0 only. In ENA's driver, the system call that sends on a queue also
+does the receiving work of that queue, at once and on the sending thread; another queue waits for its interrupt.
+Sending on queue 1 as well as receiving there was as fast as queue 0 in two of four runs, but 38 µs in the others, so
+this is not settled.
+
+**Listening on one queue of two is far worse** when messages arrive on the other, as the kernel then delivers them: at
+800k, p50 was from 44 µs to 12 ms in the runs that this happened in.
+
+During the session everything became 7 to 8 µs slower, `main` too, for a reason not found: compare the runs that looked
+into the cause only with each other.
+
+**Contents.** Every byte was compared over one queue and over two. All were right, by AF_XDP with zero-copy on both
+queues, and none was damaged or dropped.
+
+**Queues.** With an XDP program and zero-copy, this driver started with 8, 9 and all 16 queues.
+
 ## A cluster
 
 A three-member [seqeron](https://github.com/FredrikJDahlberg/seqeron) cluster on Aeron's C driver, a c6in.8xlarge for
