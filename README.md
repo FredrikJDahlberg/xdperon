@@ -41,8 +41,8 @@ be sent until the client on the leader's host had it back, replicated:
 
 ## How it uses eBPF
 
-The eBPF program is `bpf/xdperon.bpf.c`. It is built into the binaries, and loaded and attached to the interface's XDP
-hook with libbpf when they start. There it runs for each packet that arrives, before the kernel's network stack:
+The eBPF program is `core/bpf/xdperon.bpf.c`. It is built into the binaries, and loaded and attached to the interface's
+XDP hook with libbpf when they start. There it runs for each packet that arrives, before the kernel's network stack:
 
 1. A packet that is not a whole IPv4 UDP datagram without IP options goes on to the kernel.
 2. So does one whose destination address and port are not in the map `endpoints`.
@@ -75,7 +75,7 @@ On a Linux host:
 
 ```sh
 sudo apt-get install clang gcc make libbpf-dev libxdp-dev linux-libc-dev
-make                      # build/xdperon-ping
+make                      # build/xdperon-ping and build/libxdperon.a
 ```
 
 It needs root, for loading the XDP program, and Linux 5.11 or later for `--busy-poll` with AF_XDP.
@@ -95,6 +95,23 @@ sudo build/xdperon-ping ping --interface ens5 --transport xdp --peer 10.0.0.12 -
 - `build/xdperon-ping --help` lists the rest.
 
 The two sides are independent, so `udp` on one and `xdp` on the other works too.
+
+## In another program
+
+The AF_XDP code is in `core/`, apart from Aeron and `xdperon-ping`, which both link it as `build/libxdperon.a`. Its
+interface is `core/transport.h`; the eBPF program is inside the library. A program that uses it links `-lxdp -lbpf` too:
+
+```sh
+cc -I core program.c build/libxdperon.a -lxdp -lbpf
+```
+
+- **It carries datagrams and no more**: nothing is sent again, put in order or slowed down for the receiver.
+- **One thread polls and sends.** Only adding and removing ports is safe from others.
+- **One socket for each interface**, on one queue, as each attaches its own XDP program.
+- **The caller finds MAC addresses**, with `resolve_mac` or by learning them from what arrives, as `core/peers.h` does.
+- **The caller keeps payloads within the interface's MTU**, less 28 bytes, and within 3,400 bytes: sending does not
+  check.
+- **It does not reserve ports.** The kernel may give the same one to another program.
 
 ## With Aeron
 
@@ -211,5 +228,5 @@ Not tested: network cards other than ENA, and more than three hosts on a real ne
 
 ## License
 
-Apache License 2.0, see `LICENSE`. The eBPF program, `bpf/xdperon.bpf.c`, is under the BSD 2-Clause License
-(`bpf/LICENSE-BSD`) or version 2 of the GPL instead, at your choice, as it tells the kernel.
+Apache License 2.0, see `LICENSE`. The eBPF program, `core/bpf/xdperon.bpf.c`, is under the BSD 2-Clause License
+(`core/bpf/LICENSE-BSD`) or version 2 of the GPL instead, at your choice, as it tells the kernel.

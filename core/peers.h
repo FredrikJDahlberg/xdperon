@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-#include "../src/packet.h"
+#include "packet.h"
 
 enum
 {

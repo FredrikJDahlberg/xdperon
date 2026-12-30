@@ -25,8 +25,8 @@
 #include "media/aeron_udp_channel_transport_bindings.h"
 #include "media/aeron_udp_transport_poller.h"
 
-#include "../src/transport.h"
-#include "peers.h"
+#include "../core/peers.h"
+#include "../core/transport.h"
 
 enum
 {
