@@ -19,6 +19,9 @@
 #   LIMITS="aeron-xdp:4000000:100000 aeron-udp:800000:40000"   configuration, first rate, step   CLIMBS=3
 #   CONTENTS_CONFIGS="aeron-xdp"
 #   The configurations xdp-2q and aeron-xdp-2q give the interface two queues; all others have one.
+#   DPDK=<commit>      a commit of DPDK's kernel modules (dpdk.org/git/dpdk-kmods) to build at `up`, for the
+#                      configuration dpdk of `run`. Each host then has a second interface, and all is measured on that:
+#                      DPDK takes it from the kernel, and ssh needs the first
 #   BASE=<commit>      builds that version of the transport too, at `up`, for the configuration aeron-xdp-base
 set -euo pipefail
 
@@ -103,6 +106,7 @@ plan() {
     echo "image: $(aws ssm get-parameter --name "${AMI_PARAMETER}" --query Parameter.Value --output text)"
     echo "would build: $(versions)"
     echo "would launch: 2 x ${TYPE} in ${AZ}, terminating themselves after ${MINUTES} minutes"
+    [[ -z "${DPDK:-}" ]] || echo "would add: a second interface to each, for DPDK"
 }
 
 up() {
@@ -156,9 +160,20 @@ up() {
     remember PING_IP "$(address "${PING_ID}" PrivateIpAddress)"
     remember PONG_IP "$(address "${PONG_ID}" PrivateIpAddress)"
 
-    set_up "${PING_HOST}" >"${WORK}/setup-ping.log" 2>&1 &
+    if [[ -n "${DPDK:-}" ]]; then
+        # A subnet of its own, or Linux may send its datagrams through the first interface. Attached now, as an instance
+        # launched with two interfaces gets no public address.
+        remember SECOND_SUBNET "$(aws ec2 create-subnet --vpc-id "${VPC}" --cidr-block 10.97.1.0/24 \
+            --availability-zone "${AZ}" --tag-specifications "$(tags subnet)" --query Subnet.SubnetId --output text)"
+        add_interface PING "${PING_ID}"
+        add_interface PONG "${PONG_ID}"
+        remember DPDK_COMMIT "${DPDK}"
+    fi
+
+    set_up "${PING_HOST}" "${PING_MAC:-}" "${PING_IP}" >"${WORK}/setup-ping.log" 2>&1 &
     local first=$!
-    set_up "${PONG_HOST}" >"${WORK}/setup-pong.log" 2>&1 & # not "set_up || die", which would go on after an error
+    # Not "set_up || die", which would go on after an error.
+    set_up "${PONG_HOST}" "${PONG_MAC:-}" "${PONG_IP}" >"${WORK}/setup-pong.log" 2>&1 &
     local second=$! failed=
     wait "${first}" || failed="${WORK}/setup-ping.log"
     wait "${second}" || failed="${failed} ${WORK}/setup-pong.log"
@@ -170,7 +185,25 @@ address() { # address <instance> <PublicIpAddress|PrivateIpAddress>
     aws ec2 describe-instances --instance-ids "$1" --query "Reservations[0].Instances[0].$2" --output text
 }
 
-set_up() { # set_up <public address>
+# add_interface <PING|PONG> <instance>: a second one, whose address takes the place of the first's in <PING|PONG>_IP.
+add_interface() {
+    local id attachment
+    id="$(aws ec2 create-network-interface --subnet-id "${SECOND_SUBNET}" --groups "${GROUP}" \
+        --tag-specifications "$(tags network-interface)" --query NetworkInterface.NetworkInterfaceId --output text)"
+    attachment="$(aws ec2 attach-network-interface --network-interface-id "${id}" --instance-id "$2" --device-index 1 \
+        --query AttachmentId --output text)"
+    # So that it goes with the instance, which may end by itself.
+    aws ec2 modify-network-interface-attribute --network-interface-id "${id}" \
+        --attachment "AttachmentId=${attachment},DeleteOnTermination=true"
+    remember "$1_IP" "$(interface "${id}" PrivateIpAddress)"
+    remember "$1_MAC" "$(interface "${id}" MacAddress)"
+}
+
+interface() { # interface <network interface> <PrivateIpAddress|MacAddress>
+    aws ec2 describe-network-interfaces --network-interface-ids "$1" --query "NetworkInterfaces[0].$2" --output text
+}
+
+set_up() { # set_up <public address> <the second interface's MAC address, or nothing> <its address>
     local attempt
     for attempt in $(seq 40); do
         on "$1" true 2>/dev/null && break
@@ -193,7 +226,12 @@ set_up() { # set_up <public address>
         [[ "$(on "$1" 'cat /sys/module/ena/version')" == "${release#ena_linux_}"* ]] ||
             die "$1 still runs the kernel's ENA driver"
     fi
-    on "$1" "sudo xdperon/ec2/host.sh setup"
+    if [[ -n "$2" ]]; then
+        on "$1" "sudo xdperon/ec2/host.sh setup $2 $3/24"
+        on "$1" "sudo xdperon/ec2/host.sh dpdk-setup ${DPDK}"
+    else
+        on "$1" "sudo xdperon/ec2/host.sh setup"
+    fi
     [[ -n "${AERON:-}" ]] || return 0
     [[ -z "${BASE:-}" ]] || git -C "${ROOT}" archive "${BASE}" |
         on "$1" 'mkdir -p xdperon/base && tar -C xdperon/base -xf -'
@@ -203,11 +241,12 @@ set_up() { # set_up <public address>
 
 # run_one <config> <rate> <file> [more options]: one measurement, appended to the file.
 run_one() {
-    local config="$1" rate="$2" file="$3" options="${4:-}"
+    local config="$1" rate="$2" file="$3" options="${4:-}" peer="--peer ${PONG_IP}"
+    [[ "${config}" != dpdk ]] || peer="${peer} --peer-mac ${PONG_MAC}" # DPDK has no kernel to look it up
     on "${PONG_HOST}" "sudo xdperon/ec2/host.sh pong ${config} ${options}"
     echo "== ${config} ${rate}" >>"${file}"
     local status=0
-    on "${PING_HOST}" "sudo xdperon/ec2/host.sh ping ${config} --peer ${PONG_IP} --rate ${rate} \
+    on "${PING_HOST}" "sudo xdperon/ec2/host.sh ping ${config} ${peer} --rate ${rate} \
         --seconds ${SECONDS_EACH} ${options}" >>"${file}" 2>&1 || status=$?
     on "${PONG_HOST}" "sudo xdperon/ec2/host.sh stop" >>"${file}.pong" 2>&1 || true
     return "${status}"
@@ -215,10 +254,12 @@ run_one() {
 
 run() {
     load_state
+    [[ " ${CONFIGS} " != *" dpdk "* || -n "${DPDK_COMMIT:-}" ]] ||
+        die "this session has no second interface for DPDK: set DPDK at up"
     local file
     file="${WORK}/results-$(date -u +%Y%m%dT%H%M%SZ).txt"
     {
-        echo "# ${TYPE} ${AZ}"
+        echo "# ${TYPE} ${AZ} ${VERSIONS:-}${DPDK_COMMIT:+, on a second interface, DPDK modules ${DPDK_COMMIT}}"
         on "${PING_HOST}" "sudo xdperon/ec2/host.sh describe"
     } >"${file}"
 
@@ -390,8 +431,15 @@ down() {
         shift
         [[ -z "${!name:-}" ]] || aws ec2 "$@" >/dev/null || left="${left}${name}=${!name}"$'\n'
     }
+    # Interfaces that an `up` which failed had not attached, or not yet marked to go with their instance.
+    local interface
+    for interface in $(aws ec2 describe-network-interfaces --filters "Name=vpc-id,Values=${VPC:-none}" \
+        Name=status,Values=available --query 'NetworkInterfaces[].NetworkInterfaceId' --output text); do
+        aws ec2 delete-network-interface --network-interface-id "${interface}" || true # its subnet then stays
+    done
     remove GROUP delete-security-group --group-id "${GROUP:-}"
     remove SUBNET delete-subnet --subnet-id "${SUBNET:-}"
+    remove SECOND_SUBNET delete-subnet --subnet-id "${SECOND_SUBNET:-}"
     [[ -z "${GATEWAY:-}" ]] ||
         aws ec2 detach-internet-gateway --internet-gateway-id "${GATEWAY}" --vpc-id "${VPC}" || true
     remove GATEWAY delete-internet-gateway --internet-gateway-id "${GATEWAY:-}"
@@ -411,5 +459,5 @@ down() {
 
 case "${1:-}" in
     plan | up | run | aeron | limit | contents | down) "$1" ;;
-    *) sed -n '2,24s/^# \{0,1\}//p' "$0" && exit 2 ;;
+    *) sed -n '2,27s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac

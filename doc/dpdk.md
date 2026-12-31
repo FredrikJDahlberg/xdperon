@@ -23,26 +23,23 @@ Framing and checksums are the same code for both, in software, so that a compari
 DPDK then reaches the virtual link through a kernel socket, its `af_packet` driver: this tests xdperon's code, not a
 card's driver. On Ubuntu 24.04, which has DPDK 23.11, `make dpdk` also needs `libdpdk-dev` and `pkg-config`.
 
-## On a real network card
+## On EC2
 
-Not tried yet. On each host, with a second interface for the test at PCI address `0000:00:06.0`:
+`ec2/session.sh` compares it with AF_XDP and UDP when `DPDK` names a commit of DPDK's kernel modules at `up`:
 
 ```sh
-sudo apt-get install dpdk
-sudo sysctl vm.nr_hugepages=128
-sudo modprobe vfio-pci
-echo 1 | sudo tee /sys/module/vfio/parameters/enable_unsafe_noiommu_mode # where there is no IOMMU, as on most of EC2
-sudo ip link set ens6 down
-sudo dpdk-devbind.py --bind=vfio-pci 0000:00:06.0
-
-sudo taskset -c 2 build/xdperon-ping-dpdk pong --transport dpdk --device 0000:00:06.0 --local-ip 10.0.1.12
-sudo taskset -c 2 build/xdperon-ping-dpdk ping --transport dpdk --device 0000:00:06.0 --local-ip 10.0.1.11 \
-    --peer 10.0.1.12 --peer-mac 02:00:00:00:00:12 --rate 100000    # on the other host
+export DPDK=9b182be2ee4bf003c892e1312440e1e5d93eff2c
+export ENA_DRIVER="ena_linux_3.0.0 443c002ee8f2e195457414026880806d6a91a788"
+export CONFIGS="xdp dpdk" REPEATS=3
+ec2/session.sh plan
+ec2/session.sh up && ec2/session.sh run
+ec2/session.sh down
 ```
 
-`sudo dpdk-devbind.py --bind=ena 0000:00:06.0` gives the interface back to the kernel. ENA sends with less delay when
-its memory is mapped write-combined, which `vfio-pci` does not do by itself: see DPDK's guide to its ENA driver before
-measuring.
+Each host then gets a second interface, in a subnet of its own, and everything is measured on that one. Before each run
+`ec2/host.sh` gives it to the kernel's driver or to DPDK, whichever the run needs, so all take the same way through the
+network. DPDK reaches the card through `igb_uio` with `wc_activate=1`, as ENA sends with less delay when its memory is
+mapped write-combined, which `vfio-pci` does not do by itself. `use_driver` in `ec2/host.sh` shows the steps by hand.
 
 ## What a transport for Aeron would still need
 

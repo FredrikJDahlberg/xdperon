@@ -3,6 +3,8 @@
 #
 #   host.sh driver <tag> <commit>     swaps the kernel's ENA driver for that release of Amazon's, which has zero-copy
 #   host.sh setup     packages, build, and the interface, which ssh shares
+#   host.sh setup <MAC address> <address/length>   the same with a second interface, which is given that address
+#   host.sh dpdk-setup <commit>       DPDK, that commit of its kernel modules, and xdperon-ping with it
 #   host.sh ping|pong <config> [xdperon-ping options]
 #   host.sh stop                      ends pong and prints its output
 #   host.sh describe                  what the results depend on
@@ -27,6 +29,11 @@ AERON_LOG=/run/xdperon-aeron.log
 AERON_CLIENT_CORE=8 # 5 to 7 are the driver's
 export AERON_DIR=/dev/shm/xdperon
 [[ ! -f /run/xdperon-interface ]] || INTERFACE="$(cat /run/xdperon-interface)"
+DPDK_PING=build/xdperon-ping-dpdk
+KMODS=/usr/local/src/dpdk-kmods
+SECOND_ADDRESS= # of the second interface, and its place on the PCI bus
+PCI=
+[[ ! -f /run/xdperon-second ]] || read -r SECOND_ADDRESS PCI </run/xdperon-second
 
 # The swap takes the network away for some seconds, so it runs on its own and falls back to the kernel's driver.
 driver() {
@@ -58,6 +65,7 @@ setup() {
     make clean all unit CFLAGS="-O2 -g" || make clean all # the unit tests want libasan, which gcc may not bring
 
     INTERFACE="$(ip -o route show default | awk '{print $5; exit}')"
+    [[ -z "${1:-}" ]] || second_interface "$1" "$2"
     echo "${INTERFACE}" >/run/xdperon-interface
 
     systemctl disable --now irqbalance 2>/dev/null || true
@@ -68,9 +76,103 @@ setup() {
     describe
 }
 
+second_interface() { # second_interface <MAC address> <address/length>
+    INTERFACE=
+    for _ in $(seq 60); do # it is attached while the instance starts
+        INTERFACE="$(ip -br link | awk -v mac="$1" '$3 == mac {print $1; exit}')"
+        [[ -z "${INTERFACE}" ]] || break
+        sleep 1
+    done
+    [[ -n "${INTERFACE}" ]] || {
+        echo "no interface has the address $1" >&2
+        exit 1
+    }
+    SECOND_ADDRESS="$2"
+    PCI="$(basename "$(readlink -f "/sys/class/net/${INTERFACE}/device")")"
+    echo "${SECOND_ADDRESS} ${PCI}" >/run/xdperon-second
+    raise_second
+}
+
+raise_second() {
+    ip addr replace "${SECOND_ADDRESS}" dev "${INTERFACE}"
+    ip link set "${INTERFACE}" up
+    for _ in $(seq 100); do
+        [[ "$(<"/sys/class/net/${INTERFACE}/operstate")" != up ]] || return 0
+        sleep 0.1
+    done
+    echo "${INTERFACE} does not come up" >&2
+    return 1
+}
+
+dpdk-setup() {
+    export DEBIAN_FRONTEND=noninteractive
+    [[ -n "${PCI}" ]] || {
+        echo "DPDK would take the interface that ssh uses: setup needs a second one" >&2
+        exit 1
+    }
+    apt-get install -y -q --no-install-recommends dpdk git libdpdk-dev "linux-headers-$(uname -r)" pkg-config
+    git clone -q https://dpdk.org/git/dpdk-kmods "${KMODS}"
+    git -C "${KMODS}" checkout -q "$1"
+    make -C "/lib/modules/$(uname -r)/build" "M=${KMODS}/linux/igb_uio" modules
+    modprobe uio
+    # ENA sends with less delay when its memory is mapped write-combined, which vfio-pci does not do.
+    insmod "${KMODS}/linux/igb_uio/igb_uio.ko" wc_activate=1
+    sysctl -q -w vm.nr_hugepages=256
+    (($(awk '/^HugePages_Free:/ {print $2}' /proc/meminfo) >= 64)) || {
+        echo "too few hugepages" >&2
+        exit 1
+    }
+    make dpdk
+    use_driver igb_uio # to find out now whether it can be taken and given back
+    use_driver ena
+}
+
+# Gives the second interface to DPDK's kernel module or back to the kernel's driver, unless that has it already.
+use_driver() { # use_driver <igb_uio|ena>
+    [[ -n "${PCI}" ]] || return 0
+    local now=
+    [[ ! -e "/sys/bus/pci/devices/${PCI}/driver" ]] ||
+        now="$(basename "$(readlink -f "/sys/bus/pci/devices/${PCI}/driver")")"
+    if [[ "${now}" != "$1" ]]; then
+        [[ "$1" == ena ]] || ip link set "${INTERFACE}" down # or dpdk-devbind.py takes it to be in use
+        dpdk-devbind.py --bind="$1" "${PCI}"
+        [[ "$(basename "$(readlink -f "/sys/bus/pci/devices/${PCI}/driver")")" == "$1" ]] || {
+            echo "${PCI} is not bound to $1" >&2
+            return 1
+        }
+        if [[ "$1" == ena ]]; then
+            for _ in $(seq 100); do # udev gives it its name
+                [[ ! -e "/sys/class/net/${INTERFACE}" ]] || break
+                sleep 0.1
+            done
+            udevadm settle
+        fi
+    fi
+    [[ "$1" != ena ]] || raise_second
+}
+
+# The second interface's interrupts, away from the cores that are measured: they are new each time that it changes
+# drivers, and may be on any core.
+place_interrupts() {
+    [[ -n "${PCI}" ]] || return 0
+    local irq
+    for irq in "/sys/bus/pci/devices/${PCI}/msi_irqs"/*; do
+        echo 1 >"/proc/irq/${irq##*/}/smp_affinity_list" 2>/dev/null || true # some are not in use
+    done
+}
+
 # The interface's settings for a configuration, set before every run so that none carries over.
 configure() {
     local usecs_rx usecs_tx adaptive defer=0 flush=0 busy_read=0 queues=1
+    if [[ "$1" == dpdk ]]; then
+        [[ -n "${PCI}" ]] || {
+            echo "DPDK needs a second interface" >&2
+            exit 2
+        }
+        use_driver igb_uio # and the kernel has no more to set
+        return
+    fi
+    use_driver ena
     usecs_rx="$(awk '/^rx-usecs:/ {print $2}' /run/xdperon-coalescing)"
     usecs_tx="$(awk '/^tx-usecs:/ {print $2}' /run/xdperon-coalescing)"
     adaptive="$(awk '/^Adaptive RX:/ {print $3}' /run/xdperon-coalescing)"
@@ -107,10 +209,13 @@ configure() {
     sysctl -q -w net.core.busy_read="${busy_read}" # for sockets opened from now on
     echo "${defer}" >"/sys/class/net/${INTERFACE}/napi_defer_hard_irqs"
     echo "${flush}" >"/sys/class/net/${INTERFACE}/gro_flush_timeout"
+    place_interrupts
 }
 
 options() {
+    [[ "$1" == dpdk ]] || echo "--interface ${INTERFACE}"
     case "$1" in
+        dpdk) echo "--transport dpdk --device ${PCI} --local-ip ${SECOND_ADDRESS%/*}" ;;
         udp | udp-tuned | udp-read) echo "--transport udp" ;;
         udp-poll) echo "--transport udp --busy-poll 50" ;;
         xdp | xdp-2q) echo "--transport xdp" ;;
@@ -120,6 +225,10 @@ options() {
 }
 
 settings() {
+    [[ -e "/sys/class/net/${INTERFACE}" ]] || {
+        echo "${PCI} is DPDK's"
+        return
+    }
     ethtool -c "${INTERFACE}" | awk '/^Adaptive RX|^rx-usecs:|^tx-usecs:/ {gsub("\t", " "); printf "%s  ", $0} END {print ""}'
 }
 
@@ -127,10 +236,11 @@ ping() {
     local config="$1"
     shift
     configure "${config}"
+    [[ "${config}" != dpdk ]] || PING="${DPDK_PING}"
     # Again during the warm-up: ENA resets its settings when an XDP program is attached.
     { sleep 1 && configure "${config}" && settings; } &
     # shellcheck disable=SC2046 # a list of options
-    taskset -c "${CORE}" "${PING}" ping --interface "${INTERFACE}" $(options "${config}") "$@"
+    taskset -c "${CORE}" "${PING}" ping $(options "${config}") "$@"
     wait
 }
 
@@ -138,11 +248,12 @@ pong() {
     local config="$1"
     shift
     configure "${config}"
+    [[ "${config}" != dpdk ]] || PING="${DPDK_PING}"
     rm -f "${LOG}" # or the last run's "ready" would do
     # shellcheck disable=SC2046
-    setsid taskset -c "${CORE}" "${PING}" pong --interface "${INTERFACE}" $(options "${config}") "$@" \
+    setsid taskset -c "${CORE}" "${PING}" pong $(options "${config}") "$@" \
         >>"${LOG}" 2>&1 </dev/null &
-    for _ in $(seq 100); do
+    for _ in $(seq 200); do # DPDK may wait nine seconds for the link
         if grep -qs '^pong: ready' "${LOG}"; then
             configure "${config}" # again, as for ping
             settings >>"${LOG}"
@@ -155,14 +266,16 @@ pong() {
 }
 
 stop() {
-    pkill -INT -x xdperon-ping || true
-    while pgrep -x xdperon-ping >/dev/null; do
+    local name='xdperon-ping.*' # and xdperon-ping-dpdk, of which the kernel keeps 15 characters
+    pkill -INT -x "${name}" || true
+    while pgrep -x "${name}" >/dev/null; do
         sleep 0.1
     done
     cat "${LOG}"
 }
 
 describe() {
+    use_driver ena
     uname -r
     lscpu | grep 'Model name'
     ethtool -i "${INTERFACE}" | grep -E '^(driver|version|firmware)'
@@ -320,6 +433,6 @@ case "${command}" in
         aeron-counters-check | aeron-stop)
         "${command}" "$@"
         ;;
-    driver | setup | transport | ping | pong | stop | describe) "${command}" "$@" ;;
+    driver | setup | dpdk-setup | transport | ping | pong | stop | describe) "${command}" "$@" ;;
     *) echo "unknown command ${command}" >&2 && exit 2 ;;
 esac
