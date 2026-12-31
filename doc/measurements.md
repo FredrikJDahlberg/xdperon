@@ -216,6 +216,39 @@ runs. Round trips in µs, medians with the range:
   far end answered all that were sent, so replies were lost on their way back or on arrival. The cause was not looked
   for: the sender's counters of what its interface missed were 0.
 
+### With bursts, and ENA's large headers
+
+Later that day, on two other such hosts in eu-north-1a. `dpdk-large` is DPDK with `large_llq_hdr=1`, see
+[there](dpdk.md#on-ec2); the kernel's driver kept its own default. Compare only within this section: AF_XDP was 0.8 µs
+slower here than on the hosts above, and p99 was high and unsteady for all three, for a reason not found.
+
+**One message at a time, 100k a second.** Medians of four 10 s runs with the range, in µs. None was lost.
+
+| | p50 | p99 |
+| --- | --- | --- |
+| AF_XDP | 18.4 (18.4–18.4) | 75.8 (56.1–93.1) |
+| DPDK | 17.2 (17.2–17.3) | 87.5 (31.2–105.8) |
+| DPDK, large headers | 16.5 (16.4–16.5) | 78.8 (67.4–95.4) |
+
+**In bursts of 16.** Medians of four 4 s runs. The latencies include the wait within a burst.
+
+| Messages a second | | p50 | p99 | Lost |
+| --- | --- | --- | --- | --- |
+| 400k | AF_XDP | 54.3 (53.5–54.8) | 143 (69–145) | 0 |
+| | DPDK | 54.8 (54.5–54.9) | 104 (80–127) | 0 |
+| | DPDK, large headers | 51.4 (51.3–52.9) | 115 (70–227) | 0 |
+| 600k | AF_XDP | 55.3 (54.9–57.2) | 362 (140–426) | 0 |
+| | DPDK | 58.0 (57.8–58.1) | 198 (80–351) | 0 |
+| | DPDK, large headers | 54.2 (53.1–57.5) | 429 (79–451) | 0 |
+
+- **At 800k all three lost messages**: up to 0.9 % over AF_XDP, 3.5 % with large headers and 4.4 % without.
+- **All three sent the same at most, about 860,000 packets a second**, when asked for 1M, 2M and 3M. DPDK's send queue
+  was full there and AF_XDP's buffers were used up, so the limit is behind both: in the card or the network. EC2's own
+  counter of packets over the instance's allowance, `pps_allowance_exceeded`, stayed 0. What sets the limit is not
+  known.
+- **So DPDK has no higher rate to offer** with one queue and one flow. Aeron puts several small messages in a packet,
+  which is how it held 5.4M messages a second over AF_XDP.
+
 ## A cluster
 
 A three-member [seqeron](https://github.com/FredrikJDahlberg/seqeron) cluster on Aeron's C driver, a c6in.8xlarge for

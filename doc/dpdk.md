@@ -1,9 +1,9 @@
 # The DPDK prototype
 
 `make dpdk` builds `build/xdperon-ping-dpdk`: `xdperon-ping` with one more transport, `dpdk`. It is there to find out
-whether [DPDK](https://www.dpdk.org) saves enough over AF_XDP to be worth a transport for Aeron. On EC2 a round trip
-at 100k messages a second was [1 µs shorter](measurements.md#dpdk) than over AF_XDP, 16.6 µs against 17.6. Nothing else
-in xdperon needs DPDK.
+whether [DPDK](https://www.dpdk.org) saves enough over AF_XDP to be worth a transport for Aeron. By what was
+[measured on EC2](measurements.md#dpdk) it does not: a round trip was 1 to 2 µs shorter, of 18, and the highest rate was
+the same. Nothing else in xdperon needs DPDK.
 
 DPDK drives the network card from the process, without the kernel. On most cards, ENA among them, it takes the whole
 interface: the kernel no longer sees it, so **do not give it the interface that ssh uses**.
@@ -50,7 +50,8 @@ mapped write-combined, which `vfio-pci` does not do by itself. `use_driver` in `
   descriptor, 96 bytes by default, and fetches the rest from memory. With this it takes 224, and so all of a 100-byte
   message, which is 142 with its headers. The kernel's driver has a setting of its own, which is left as it comes.
 
-Neither has been measured yet.
+[Measured](measurements.md#with-bursts-and-enas-large-headers), the large headers saved 0.7 µs, and bursts brought AF_XDP
+and DPDK to the same highest rate.
 
 ## What a transport for Aeron would still need
 
