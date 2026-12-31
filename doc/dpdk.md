@@ -1,8 +1,9 @@
 # The DPDK prototype
 
 `make dpdk` builds `build/xdperon-ping-dpdk`: `xdperon-ping` with one more transport, `dpdk`. It is there to find out
-whether [DPDK](https://www.dpdk.org) saves enough over AF_XDP to be worth a transport for Aeron. **It has only run over
-virtual links, never on a real network card, so nothing is known about its speed.** Nothing else in xdperon needs DPDK.
+whether [DPDK](https://www.dpdk.org) saves enough over AF_XDP to be worth a transport for Aeron. On EC2 a round trip
+at 100k messages a second was [1 µs shorter](measurements.md#dpdk) than over AF_XDP, 16.6 µs against 17.6. Nothing else
+in xdperon needs DPDK.
 
 DPDK drives the network card from the process, without the kernel. On most cards, ENA among them, it takes the whole
 interface: the kernel no longer sees it, so **do not give it the interface that ssh uses**.

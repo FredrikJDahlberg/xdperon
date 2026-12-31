@@ -212,6 +212,7 @@ set_up() { # set_up <public address> <the second interface's MAC address, or not
     done
     COPYFILE_DISABLE=1 tar -C "${ROOT}" --exclude ./build --exclude ./.git -czf - . |
         on "$1" 'mkdir -p xdperon && tar -C xdperon -xzf -'
+    [[ -z "$2" ]] || on "$1" "sudo xdperon/ec2/host.sh keep $2"
     if [[ -n "${ENA_DRIVER:-}" ]]; then
         on "$1" "sudo xdperon/ec2/host.sh driver ${ENA_DRIVER}"
         on "$1" -O exit 2>/dev/null || true # the swap breaks the shared connection

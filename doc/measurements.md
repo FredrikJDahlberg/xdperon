@@ -192,6 +192,30 @@ overflow the card when asked for 3M a second, as its one thread for both ways th
 **Contents.** Every byte of 44 million messages was compared first, as on 30 December. All were right and in order, all
 but one datagram went by AF_XDP, and none was damaged or dropped.
 
+## DPDK
+
+`xdperon-ping` over AF_XDP and over the [DPDK prototype](dpdk.md), 31 December 2026: two other c6in.8xlarge in
+eu-north-1a, kernel 7.0.0-1021-aws, 100-byte messages, one queue. Each host had a second interface that was measured,
+driven in turn by Amazon's `ena` driver 3.0.0 with zero-copy and no interrupt delay, and by DPDK 23.11 through `igb_uio`
+with its memory mapped write-combined. The two took turns. **This is a first look**, on one launch, with few and short
+runs. Round trips in µs, medians with the range:
+
+| Messages a second | Transport | p50 | p99 | p99.9 | Runs |
+| --- | --- | --- | --- | --- | --- |
+| 100k | AF_XDP | 17.6 (17.6–17.7) | 26.6 (26.2–27.1) | 32.0 (29.6–32.3) | 3 of 10 s |
+| 100k | DPDK | 16.6 (16.5–16.6) | 24.9 (22.9–25.6) | 29.6 (29.3–30.1) | 3 of 10 s |
+| 600k | AF_XDP | 43.8 (43.8–43.9) | 63.3 (63.0–63.6) | 77.0 (75.5–78.5) | 2 of 4 s |
+| 600k | DPDK | 40.5 (39.9–41.2) | 60.2 (57.8–62.6) | 86.2 (71.7–100.8) | 2 of 4 s |
+
+- **DPDK saved 1 µs of 17.6 at 100k**, and about 3 of 44 at 600k. No message was lost at either rate.
+- **Both fell behind when asked for 1M**, and for 1.6M. By how late they ended, AF_XDP sent about 650,000 a second and
+  DPDK about 835,000.
+- **There DPDK's send queue was full**, so its limit was how fast the card took the datagrams. `xdperon-ping` hands them
+  over one at a time. Aeron's come in bursts, so this says little about what Aeron would hold: over AF_XDP that was 5.4M.
+- **DPDK lost 1,000 to 2,400 of 6 to 9.6 million messages** at those two rates, and AF_XDP none. The
+  far end answered all that were sent, so replies were lost on their way back or on arrival. The cause was not looked
+  for: the sender's counters of what its interface missed were 0.
+
 ## A cluster
 
 A three-member [seqeron](https://github.com/FredrikJDahlberg/seqeron) cluster on Aeron's C driver, a c6in.8xlarge for

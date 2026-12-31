@@ -1,6 +1,7 @@
 #!/bin/bash
 # The part of session.sh that runs on an instance, as root.
 #
+#   host.sh keep <MAC address>        keeps Ubuntu's own network set-up off the second interface; the first of all
 #   host.sh driver <tag> <commit>     swaps the kernel's ENA driver for that release of Amazon's, which has zero-copy
 #   host.sh setup     packages, build, and the interface, which ssh shares
 #   host.sh setup <MAC address> <address/length>   the same with a second interface, which is given that address
@@ -34,6 +35,20 @@ KMODS=/usr/local/src/dpdk-kmods
 SECOND_ADDRESS= # of the second interface, and its place on the PCI bus
 PCI=
 [[ ! -f /run/xdperon-second ]] || read -r SECOND_ADDRESS PCI </run/xdperon-second
+
+# cloud-init sets the whole network up again when an interface appears, which is at each change of its driver too: ssh's
+# interface loses its address for a moment, and it takes seconds of processor time.
+keep() {
+    cloud-init status --wait >/dev/null || true
+    sleep 5 # the interface has just been attached, and what that started must be over
+    systemctl mask --now cloud-init-hotplugd.socket
+    while systemctl -q is-active cloud-init-hotplugd.service; do
+        sleep 0.5
+    done
+    # Before netplan's file for it in the order of names.
+    printf '[Match]\nPermanentMACAddress=%s\n[Link]\nUnmanaged=yes\n' "$1" >/etc/systemd/network/00-xdperon.network
+    networkctl reload
+}
 
 # The swap takes the network away for some seconds, so it runs on its own and falls back to the kernel's driver.
 driver() {
@@ -94,7 +109,8 @@ second_interface() { # second_interface <MAC address> <address/length>
 }
 
 raise_second() {
-    ip addr replace "${SECOND_ADDRESS}" dev "${INTERFACE}"
+    ip addr flush dev "${INTERFACE}"
+    ip addr add "${SECOND_ADDRESS}" dev "${INTERFACE}"
     ip link set "${INTERFACE}" up
     for _ in $(seq 100); do
         [[ "$(<"/sys/class/net/${INTERFACE}/operstate")" != up ]] || return 0
@@ -433,6 +449,6 @@ case "${command}" in
         aeron-counters-check | aeron-stop)
         "${command}" "$@"
         ;;
-    driver | setup | dpdk-setup | transport | ping | pong | stop | describe) "${command}" "$@" ;;
+    keep | driver | setup | dpdk-setup | transport | ping | pong | stop | describe) "${command}" "$@" ;;
     *) echo "unknown command ${command}" >&2 && exit 2 ;;
 esac

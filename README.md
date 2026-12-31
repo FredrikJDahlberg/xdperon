@@ -252,7 +252,7 @@ jar built, and up to 5 GB in `/dev/shm`.
 ## DPDK
 
 `make dpdk` builds a prototype of the same over DPDK, as another transport of `xdperon-ping`, to find out whether that
-would save anything over AF_XDP. It has not run on a real network card yet. See [`doc/dpdk.md`](doc/dpdk.md).
+would save anything over AF_XDP: 1 µs of 17.6 in a first measurement. See [`doc/dpdk.md`](doc/dpdk.md).
 
 ## On EC2
 
