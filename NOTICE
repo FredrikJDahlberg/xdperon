@@ -3,3 +3,17 @@ Copyright 2026 Fredrik Dahlberg
 
 Licensed under the Apache License, Version 2.0 (see LICENSE), but for core/bpf/xdperon.bpf.c, which is under the BSD
 2-Clause License (see core/bpf/LICENSE-BSD) or version 2 of the GNU General Public License.
+
+Binaries of xdperon also contain small parts of the headers of libxdp and libbpf. Both are offered under LGPL 2.1 or the
+BSD 2-Clause License, and are used here under the latter, whose conditions and disclaimer are those in
+core/bpf/LICENSE-BSD. Their copyright notices are:
+
+libxdp (https://github.com/xdp-project/xdp-tools)
+Copyright(c) 2018 - 2021 Intel Corporation.
+
+libbpf (https://github.com/libbpf/libbpf)
+Copyright (C) 2013-2015 Alexei Starovoitov <ast@kernel.org>
+Copyright (C) 2015 Wang Nan <wangnan0@huawei.com>
+Copyright (C) 2015 Huawei Inc.
+Copyright (c) 2019 Facebook
+Copyright (C) 2021 Facebook
