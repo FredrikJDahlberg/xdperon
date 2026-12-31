@@ -10,6 +10,10 @@
 
 #include "packet.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define ALL_QUEUES (-1)   // receives on every queue of the interface, and sends on the first
 #define XSK_MAX_QUEUES 16 // for ALL_QUEUES: each adds 8 MB and a little to every poll
 
@@ -85,5 +89,9 @@ bool find_interface_ip(const char* interface, uint32_t* ip);
 
 // Fills in the MAC address of an IPv4 neighbour on the interface, asking for it if need be.
 bool resolve_mac(const char* interface, struct packet_address* peer);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

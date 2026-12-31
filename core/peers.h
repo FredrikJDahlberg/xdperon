@@ -7,6 +7,10 @@
 
 #include "packet.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 enum
 {
     PEER_SETS = 128,
@@ -31,5 +35,9 @@ void peers_heard(struct peers* peers, uint32_t ip, const uint8_t* mac, int64_t n
 
 // Returns NULL for a peer not heard for PEER_LIFETIME_MS: its address may have moved to another machine.
 const uint8_t* peers_find(const struct peers* peers, uint32_t ip, int64_t now_ms);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

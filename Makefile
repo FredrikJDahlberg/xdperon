@@ -1,6 +1,7 @@
 # Builds on Linux with clang, libbpf and libxdp. `make check` builds and tests in a container, from any host.
 CLANG ?= clang
 CC ?= cc
+CXX ?= c++
 CFLAGS ?= -O2 -g
 BUILD := build
 MULTIARCH := $(shell $(CC) -print-multiarch 2>/dev/null)
@@ -38,6 +39,13 @@ $(BUILD)/xdperon-ping: $(SOURCES) $(wildcard src/*.h) $(CORE_HEADERS) $(CORE_LIB
 # The example of a program on the core alone.
 $(BUILD)/datagrams: examples/datagrams.c $(CORE_HEADERS) $(CORE_LIBRARY)
 	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE examples/datagrams.c $(CORE_LIBRARY) -o $@ -lxdp -lbpf
+
+# That the headers and the library work from C++.
+$(BUILD)/cplusplus: test/cplusplus.cpp aeron/xdperon_counters.h $(CORE_HEADERS) $(CORE_LIBRARY)
+	$(CXX) -std=c++11 -Wall -Wextra -Werror -O2 -g test/cplusplus.cpp $(CORE_LIBRARY) -o $@ -lxdp -lbpf
+
+cplusplus: $(BUILD)/cplusplus
+	$(BUILD)/cplusplus
 
 # The transport for Aeron's C driver, and a client to measure it. AERON is an Aeron source tree, of the release that the
 # driver is, and AERON_BUILD where CMake built it.
@@ -96,4 +104,4 @@ check: unit
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: always all aeron aeron-sanitized aeron-mismatched unit check clean
+.PHONY: always all aeron aeron-sanitized aeron-mismatched cplusplus unit check clean

@@ -116,6 +116,8 @@ interface is `core/transport.h`; the eBPF program is inside the library. A progr
 cc -I core program.c build/libxdperon.a -lxdp -lbpf
 ```
 
+C++ programs can include the headers as they are.
+
 `examples/datagrams.c` is a whole program: one side sends back what it gets, the other sends a text and waits for it.
 Each needs a host of its own:
 

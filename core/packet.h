@@ -7,6 +7,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define PACKET_MAC_LENGTH 6
 #define PACKET_HEADER_LENGTH 42 // Ethernet 14, IPv4 20, UDP 8
 
@@ -31,5 +35,9 @@ bool packet_intact(const uint8_t* frame);
 
 // The UDP checksum, in network byte order, over the pseudo-header, header and payload: 0 when the stored checksum is right.
 uint16_t packet_udp_checksum(const uint8_t* ip_header, size_t udp_length);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
