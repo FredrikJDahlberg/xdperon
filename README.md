@@ -290,3 +290,10 @@ hosts on a real network.
 
 Apache License 2.0, see `LICENSE`. The eBPF program, `core/bpf/xdperon.bpf.c`, is under the BSD 2-Clause License
 (`core/bpf/LICENSE-BSD`) or version 2 of the GPL instead, at your choice, as it tells the kernel.
+
+Both allow private and commercial use, also in closed-source products. If you distribute binaries:
+
+- **Include `LICENSE`, `NOTICE` and `core/bpf/LICENSE-BSD`.** The binaries contain the eBPF program, and small parts of
+  the headers of libbpf and libxdp, which are used under the BSD 2-Clause License.
+- **Link libxdp dynamically**, as the Makefile does where the shared library is installed. The static `libxdp.a` also
+  contains eBPF programs under version 2 of the GPL alone, which xdperon does not use.
