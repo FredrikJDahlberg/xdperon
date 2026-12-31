@@ -154,6 +154,44 @@ queues, and none was damaged or dropped.
 
 **Queues.** With an XDP program and zero-copy, this driver started with 8, 9 and all 16 queues.
 
+## Aeron, after the changes of 30 December
+
+31 December 2026, two other c6in.8xlarge in eu-north-1a, set up as in the two sections above, with one queue. *Before*
+is `b77ce57` and *now* is `1db074a`. Between them, xdperon came to take back every send buffer that is done with, to
+send a burst by AF_XDP whole or not at all, and to count what the interface drops and which channels are left to the
+kernel.
+
+**Round trips at 100k messages a second**, in µs, and one stream one way as fast as it goes. Medians of 15 rounds of
+10 s with the range, taking turns as before. No message was lost.
+
+| | p50 | p99 | p99.9 | One stream, messages a second |
+| --- | --- | --- | --- | --- |
+| UDP | 33.4 (33.1–34.6) | 87.1 (73.2–122.7) | 193.8 (167.4–235.0) | 4.94M (4.91–4.98) |
+| AF_XDP, before | 19.2 (19.1–19.9) | 48.2 (33.1–64.4) | 111.8 (74.9–178.9) | 5.97M (5.96–5.99) |
+| AF_XDP, now | 19.1 (19.1–19.7) | 47.4 (33.0–59.1) | 113.2 (90.0–131.5) | 5.98M (5.97–5.99) |
+
+At this rate the changes cost nothing that could be measured. This has one channel each way, so it does not show what
+they are for: before, send buffers ran short when more than 16 channels sent at once.
+
+**The highest rate held**, each way, in steps of 100k from 4M. Three climbs each, taking turns, with before always
+first. A step was 10 s here and 3 s in the section on checksums, so do not compare the two.
+
+| | Held | p50 / p99 there, µs |
+| --- | --- | --- |
+| AF_XDP, before | 5.1M, 5.0M, 5.1M | 55 / 337 at 5.0M |
+| AF_XDP, now | 5.0M, 5.0M, 5.0M | 65 / 468 |
+
+**It is now a little slower close to its limit.** Up to 4.5M the two were alike. From 4.6M, p50 was higher in nearly
+every climb: by 4 µs at 4.6M and 10 µs at 5.0M, by the medians. The cause was not looked for.
+
+**The count of what the interface drops works with zero-copy.** In one step, at 4.1M, xdperon counted 12 packets, and
+the network card's own count of overruns was 12 as well. Aeron sent again what was missing. Neither count rose at
+any other time, not even where Aeron fell behind: its flow control holds the sender back first. Nor did `xdperon-ping`
+overflow the card when asked for 3M a second, as its one thread for both ways then sends late.
+
+**Contents.** Every byte of 44 million messages was compared first, as on 30 December. All were right and in order, all
+but one datagram went by AF_XDP, and none was damaged or dropped.
+
 ## A cluster
 
 A three-member [seqeron](https://github.com/FredrikJDahlberg/seqeron) cluster on Aeron's C driver, a c6in.8xlarge for
