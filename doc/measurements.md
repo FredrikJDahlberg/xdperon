@@ -222,7 +222,38 @@ to be sent until the client had it back, committed by the cluster. p50 / p99 in 
 | 1.31M | fell behind in all five | 76 / 147 |
 | 1.38M | | held in two of five |
 
-That is a quarter of what Aeron alone holds over AF_XDP, so there the network is probably not the limit.
+Over AF_XDP that was the limit of the benchmark's client, not of the cluster: it fell behind its schedule with hardly a
+send refused.
+
+**With a faster client**, 31 December 2026, on other hosts in us-east-1. xdperon was the same as on 30 December,
+`d8e02b5`. seqeron's client had become faster, and the two clients took turns. The steps were the same, then of 10 %
+from 1.52M. The highest rate held, climb by climb:
+
+| | Old client | Faster client |
+| --- | --- | --- |
+| UDP | 1.19M, 1.25M, 1.25M, 1.25M, 0.47M | 1.31M, 1.31M, 1.31M, 1.19M, and one that failed at its first step, 0.47M |
+| AF_XDP | 1.25M, 1.31M, 1.31M | 2.02M, 2.23M, 2.45M |
+
+Medians of p50 / p99 in µs with the faster client:
+
+| Messages a second | UDP | AF_XDP |
+| --- | --- | --- |
+| 1.08M | 62 / 225 | 42 / 57 |
+| 1.25M | 69 / 84 | 44 / 59 |
+| 1.31M | 70 / 85 | 44 / 60 |
+| 1.38M | fell behind | 45 / 60 |
+| 1.67M | | 49 / 65 |
+| 2.02M | | 53 / 70 |
+| 2.23M | | 56 / 3,217, held in two of three |
+
+- AF_XDP held 54 to 86 % more than UDP did at best.
+- Over UDP the limit is probably the driver's sender thread. At 1.38M the leader sent about 460,000 packets a second,
+  with next to no retransmissions. The thread's CPU time was not measured.
+- What limits the cluster over AF_XDP now is not known. It is less than half of what Aeron alone holds, so the network
+  is probably not the limit.
+- Three climbs over UDP ended early, all with the same member as the leader. That member also led the best climb over
+  AF_XDP, so the reason is open.
+- This was one launch, with one client. No message was lost.
 
 In the second session of 29 December the AF_XDP runs came after the others, on the same hosts. seqeron's own document of
 this, `doc/records/plans/network-settings.md`, also has its Java driver.
