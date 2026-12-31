@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// xdperon-ping: round-trip latency between two hosts over a kernel UDP socket or AF_XDP.
+// xdperon-ping: round-trip latency between two hosts over a kernel UDP socket or AF_XDP, or DPDK in the build of
+// `make dpdk`.
 #include <arpa/inet.h>
 #include <errno.h>
 #include <getopt.h>
@@ -13,6 +14,9 @@
 #include "histogram.h"
 #include "tool.h"
 #include "udp.h"
+#ifdef WITH_DPDK
+#include "../core/dpdk.h"
+#endif
 
 const char tool_name[] = "xdperon-ping";
 
@@ -30,10 +34,19 @@ struct message
     uint64_t due_ns;
 };
 
+enum kind
+{
+    KERNEL_UDP,
+    AF_XDP_SOCKET,
+    DPDK
+};
+
 struct arguments
 {
     struct transport_options transport;
-    bool xdp;
+    enum kind kind;
+    const char* device;        // DPDK's, in place of the interface
+    const char* eal_arguments; // DPDK's
     bool ping;
     struct packet_address peer;
     bool has_peer_mac;
@@ -205,6 +218,12 @@ static void usage(FILE* out)
           "  --copy auto|on|off    xdp: off requires zero-copy (default auto)\n"
           "  --generic-xdp         xdp: for drivers without XDP; slow\n"
           "  --busy-poll USEC      poll the driver from this thread instead of waiting for interrupts\n"
+#ifdef WITH_DPDK
+          "for --transport dpdk, which takes no --interface and needs --peer-mac to ping:\n"
+          "  --device DEVICE       a PCI address, or a virtual device such as net_af_packet0,iface=veth0\n"
+          "  --local-ip IP         this side's address, as the kernel has none for the interface\n"
+          "  --eal \"ARGUMENTS\"     more arguments for DPDK itself\n"
+#endif
           "ping only:\n"
           "  --peer IP[:PORT]      the pong side (default port 40100)\n"
           "  --peer-mac MAC        xdp: its MAC, or the gateway's when it is on another subnet\n"
@@ -249,6 +268,28 @@ static void parse_mac(const char* text, uint8_t* mac)
     }
 }
 
+static enum kind parse_kind(const char* text)
+{
+    if (strcmp(text, "udp") == 0)
+    {
+        return KERNEL_UDP;
+    }
+    if (strcmp(text, "xdp") == 0)
+    {
+        return AF_XDP_SOCKET;
+    }
+#ifdef WITH_DPDK
+    if (strcmp(text, "dpdk") == 0)
+    {
+        return DPDK;
+    }
+    fail("--transport is udp, xdp or dpdk, not '%s'", text);
+#else
+    fail("--transport is udp or xdp, not '%s'%s", text,
+         strcmp(text, "dpdk") == 0 ? ": `make dpdk` builds an xdperon-ping that has it" : "");
+#endif
+}
+
 static struct arguments parse_arguments(int argc, char** argv)
 {
     static const struct option options[] = { { "transport", required_argument, NULL, 't' },
@@ -264,6 +305,9 @@ static struct arguments parse_arguments(int argc, char** argv)
                                              { "seconds", required_argument, NULL, 's' },
                                              { "warmup", required_argument, NULL, 'w' },
                                              { "size", required_argument, NULL, 'z' },
+                                             { "device", required_argument, NULL, 'd' },
+                                             { "local-ip", required_argument, NULL, 'l' },
+                                             { "eal", required_argument, NULL, 'e' },
                                              { "help", no_argument, NULL, 'h' },
                                              { 0 } };
     struct arguments arguments = { .transport.queue = ALL_QUEUES,
@@ -277,11 +321,19 @@ static struct arguments parse_arguments(int argc, char** argv)
         switch (option)
         {
             case 't':
-                arguments.xdp = strcmp(optarg, "xdp") == 0;
-                if (!arguments.xdp && strcmp(optarg, "udp") != 0)
+                arguments.kind = parse_kind(optarg);
+                break;
+            case 'd':
+                arguments.device = optarg;
+                break;
+            case 'l':
+                if (inet_pton(AF_INET, optarg, &arguments.transport.local_ip) != 1)
                 {
-                    fail("--transport is udp or xdp, not '%s'", optarg);
+                    fail("--local-ip takes an IPv4 address, not '%s'", optarg);
                 }
+                break;
+            case 'e':
+                arguments.eal_arguments = optarg;
                 break;
             case 'i':
                 arguments.transport.interface = optarg;
@@ -334,7 +386,8 @@ static struct arguments parse_arguments(int argc, char** argv)
                 exit(2);
         }
     }
-    if (optind + 1 != argc || !arguments.transport.interface ||
+    const bool dpdk = arguments.kind == DPDK;
+    if (optind + 1 != argc || !(dpdk ? arguments.device : arguments.transport.interface) ||
         (strcmp(argv[optind], "ping") != 0 && strcmp(argv[optind], "pong") != 0))
     {
         usage(stderr);
@@ -349,11 +402,60 @@ static struct arguments parse_arguments(int argc, char** argv)
     {
         arguments.transport.local_port = htons(arguments.ping ? 40101 : 40100);
     }
-    if (!find_interface_ip(arguments.transport.interface, &arguments.transport.local_ip))
+    if (dpdk && !arguments.transport.local_ip)
+    {
+        fail("dpdk needs --local-ip");
+    }
+    if (dpdk && arguments.ping && !arguments.has_peer_mac)
+    {
+        fail("dpdk needs --peer-mac to ping, as it cannot look the address up");
+    }
+    if (!dpdk && !find_interface_ip(arguments.transport.interface, &arguments.transport.local_ip))
     {
         fail("cannot read the IPv4 address of %s: %s", arguments.transport.interface, strerror(errno));
     }
     return arguments;
+}
+
+static struct transport* open_transport(const struct arguments* arguments)
+{
+    if (arguments->kind == KERNEL_UDP)
+    {
+        return udp_open(&arguments->transport);
+    }
+    struct transport* transport;
+    size_t most;
+#ifdef WITH_DPDK
+    if (arguments->kind == DPDK)
+    {
+        const struct dpdk_options options = { .device = arguments->device,
+                                              .eal_arguments = arguments->eal_arguments,
+                                              .local_ip = arguments->transport.local_ip,
+                                              .local_port = arguments->transport.local_port };
+        transport = dpdk_open(&options);
+        if (!transport)
+        {
+            fail("%s", dpdk_error());
+        }
+        printf("dpdk: %s\n", dpdk_description(transport));
+        most = dpdk_max_payload(transport);
+    }
+    else
+#endif
+    {
+        transport = xsk_open(&arguments->transport);
+        if (!transport)
+        {
+            fail("%s", xsk_error());
+        }
+        printf("xsk: %s\n", xsk_description(transport));
+        most = xsk_max_payload(transport);
+    }
+    if (arguments->ping && arguments->size > most)
+    {
+        fail("--size is at most %zu with this interface's MTU", most);
+    }
+    return transport;
 }
 
 int main(int argc, char** argv)
@@ -363,23 +465,11 @@ int main(int argc, char** argv)
 
     stop_on_signals();
 
-    struct transport* transport = arguments.xdp ? xsk_open(&arguments.transport) : udp_open(&arguments.transport);
-    if (!transport)
-    {
-        fail("%s", xsk_error());
-    }
-    if (arguments.xdp)
-    {
-        printf("xsk: %s\n", xsk_description(transport));
-        if (arguments.ping && arguments.size > xsk_max_payload(transport))
-        {
-            fail("--size is at most %zu with this interface's MTU", xsk_max_payload(transport));
-        }
-    }
+    struct transport* transport = open_transport(&arguments);
     if (arguments.ping)
     {
         // Attaching a program can reset the link, so the peer is looked up after it.
-        if (arguments.xdp && !arguments.has_peer_mac && !resolve_mac(arguments.transport.interface, &arguments.peer))
+        if (arguments.kind == AF_XDP_SOCKET && !arguments.has_peer_mac && !resolve_mac(arguments.transport.interface, &arguments.peer))
         {
             fail("no MAC address found for the peer: give --peer-mac");
         }

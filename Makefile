@@ -36,6 +36,24 @@ $(CORE_LIBRARY): $(CORE:%=$(BUILD)/core/%.o)
 $(BUILD)/xdperon-ping: $(SOURCES) $(wildcard src/*.h) $(CORE_HEADERS) $(CORE_LIBRARY)
 	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE $(SOURCES) $(CORE_LIBRARY) -o $@ -lxdp -lbpf
 
+# A prototype of the same over DPDK, which only this needs: core/dpdk.h is its interface.
+DPDK_LIBRARY := $(BUILD)/libxdperon_dpdk.a
+DPDK_CFLAGS = $(patsubst -I%,-isystem %,$(or $(shell pkg-config --cflags libdpdk),\
+	$(error DPDK is not installed: apt-get install libdpdk-dev pkg-config)))
+
+dpdk: $(DPDK_LIBRARY) $(BUILD)/xdperon-ping-dpdk
+
+$(BUILD)/core/dpdk.o: core/dpdk.c $(CORE_HEADERS) | $(BUILD)/core
+	$(CC) $(ALL_CFLAGS) -fPIC -fvisibility=hidden -D_GNU_SOURCE $(DPDK_CFLAGS) -c $< -o $@
+
+$(DPDK_LIBRARY): $(BUILD)/core/dpdk.o $(BUILD)/core/packet.o
+	rm -f $@
+	$(AR) rcs $@ $^
+
+$(BUILD)/xdperon-ping-dpdk: $(SOURCES) $(wildcard src/*.h) $(CORE_HEADERS) $(CORE_LIBRARY) $(DPDK_LIBRARY)
+	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE -DWITH_DPDK $(SOURCES) $(DPDK_LIBRARY) $(CORE_LIBRARY) -o $@ -lxdp -lbpf \
+		$$(pkg-config --libs libdpdk)
+
 # The example of a program on the core alone.
 $(BUILD)/datagrams: examples/datagrams.c $(CORE_HEADERS) $(CORE_LIBRARY)
 	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE examples/datagrams.c $(CORE_LIBRARY) -o $@ -lxdp -lbpf
@@ -101,7 +119,11 @@ check: unit
 	docker run --rm --privileged xdperon:local test/namespaces.sh build/xdperon-ping build/socket \
 		build/datagrams
 
+check-dpdk:
+	docker build -f Dockerfile.dpdk -t xdperon-dpdk:local .
+	docker run --rm --privileged xdperon-dpdk:local test/dpdk.sh build/xdperon-ping-dpdk
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: always all aeron aeron-sanitized aeron-mismatched cplusplus unit check clean
+.PHONY: always all aeron aeron-sanitized aeron-mismatched cplusplus unit check check-dpdk dpdk clean

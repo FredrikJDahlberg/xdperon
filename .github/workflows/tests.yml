@@ -25,6 +25,14 @@ jobs:
       - uses: actions/checkout@v7
       - run: make check
 
+  dpdk:
+    name: the DPDK prototype
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: make check-dpdk
+
   aeron:
     name: Aeron's C driver
     runs-on: ubuntu-24.04

@@ -249,6 +249,11 @@ three. It drops 1 % of the packets, kills the leader's driver and cuts the leade
 every message once, in order. It needs Java 21, a seqeron checkout that has `sequencer.externalDriver`, with its uber
 jar built, and up to 5 GB in `/dev/shm`.
 
+## DPDK
+
+`make dpdk` builds a prototype of the same over DPDK, as another transport of `xdperon-ping`, to find out whether that
+would save anything over AF_XDP. It has not run on a real network card yet. See [`doc/dpdk.md`](doc/dpdk.md).
+
 ## On EC2
 
 `ec2/session.sh` does all of this section: `plan` checks the account and creates nothing, `up` launches two instances in
