@@ -60,7 +60,7 @@ exchange() {
     : >"${OUT}/ping"
     : >"${OUT}/pong"
     side b "${pong}"
-    ip netns exec "${B}" "${PING}" pong "${OPTIONS[@]}" >"${OUT}/pong" 2>&1 &
+    ip netns exec "${B}" "${PING}" pong "${OPTIONS[@]}" --burst "${PONG_BURST:-1}" >"${OUT}/pong" 2>&1 &
     PONG=$!
     for _ in $(seq 100); do
         ! grep -q ready "${OUT}/pong" || break
@@ -90,6 +90,17 @@ run "udp ping, dpdk pong"  udp dpdk
 run "dpdk ping, xdp pong"  dpdk xdp
 run "xdp ping, dpdk pong"  xdp dpdk
 
+# Bursts, also of a size that the last one does not fill, and more than there is room for.
+PONG_BURST=16
+run "dpdk, bursts of 16"   dpdk dpdk --rate 20000 --burst 16
+run "dpdk, bursts of 64"   dpdk dpdk --rate 20000 --burst 64
+run "dpdk, bursts of 7"    dpdk xdp --rate 20000 --burst 7
+run "xdp, bursts of 16"    xdp dpdk --rate 20000 --burst 16
+exchange "too fast" dpdk dpdk --rate 20000000 --burst 64
+grep -qE 'sent 40000000, lost [0-9]+, reordered 0, duplicated 0' "${OUT}/ping" || fail "too fast: not all sent in order"
+printf '%-28s %s\n' "too fast" "$(grep 'ping: sent' "${OUT}/ping")"
+PONG_BURST=1
+
 # Damaged datagrams are dropped and counted: here, those that the kernel sends with the checksum left unfinished.
 ip netns exec "${A}" ethtool -K veth-a tx on >/dev/null
 exchange "wrong checksums" udp dpdk
@@ -118,6 +129,8 @@ EAL=(--eal "--no-huge -m 128")
 VETH=(--transport dpdk --device "net_af_packet0,iface=veth-a" "${EAL[@]}")
 refused "no address"         "needs --local-ip"  pong "${VETH[@]}"
 refused "no peer's MAC"      "needs --peer-mac"  ping "${VETH[@]}" --local-ip 10.99.0.1 --peer 10.99.0.2
+refused "a burst without a rate" "needs --rate"  ping "${VETH[@]}" --local-ip 10.99.0.1 --peer 10.99.0.2 \
+    --peer-mac "${MAC_B}" --burst 2
 refused "no such interface"  "xdperon-ping: "    pong --transport dpdk --device net_af_packet0,iface=none \
     --local-ip 10.99.0.1 "${EAL[@]}"
 refused "no such PCI device" "DPDK finds 0"      pong --transport dpdk --device 0000:7f:1f.7 --local-ip 10.99.0.1 \

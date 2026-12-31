@@ -70,6 +70,7 @@ run "xdp, busy poll"          "--transport xdp --busy-poll 20"  "--transport xdp
 run "xdp, generic"            "--transport xdp --generic-xdp"   "--transport xdp --generic-xdp"
 run "xdp ping, udp pong"      "--transport udp"                 "--transport xdp"
 run "udp ping, xdp pong"      "--transport xdp"                 "--transport udp"
+run "xdp, bursts of 16"       "--transport xdp --burst 16"      "--transport xdp --rate 20000 --burst 16"
 run "xdp, 1458 bytes"         "--transport xdp"                 "--transport xdp --size 1458"
 run "xdp, 24 bytes"           "--transport xdp"                 "--transport xdp --size 24"
 

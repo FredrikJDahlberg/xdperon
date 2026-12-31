@@ -20,6 +20,7 @@
 
 const char tool_name[] = "xdperon-ping";
 
+#define MOST_BURST 64
 #define MAX_PAYLOAD 1458 // a 1,500-byte Ethernet frame, less the headers
 #define MAGIC 0x70646278u
 #define REPLY_TIMEOUT_NS 100000000ull // closed loop: the ping counts as lost after this
@@ -51,14 +52,25 @@ struct arguments
     struct packet_address peer;
     bool has_peer_mac;
     uint64_t rate; // 0 sends the next ping when the reply is in
+    uint64_t burst; // datagrams that the card is told of at once
     uint64_t seconds;
     uint64_t warmup_seconds;
     size_t size;
 };
 
-struct pong_state
+// Sends datagrams that leave together, at the latest with flush.
+struct sender
 {
     struct transport* transport;
+    enum kind kind;
+    uint16_t port; // this side's, in network byte order
+};
+
+struct pong_state
+{
+    struct sender sender;
+    bool burst;  // answers all that a poll brings at once
+    bool queued; // answers that have not been flushed
     uint64_t replied;
     uint64_t refused;
 };
@@ -75,6 +87,35 @@ struct ping_state
     uint64_t seen[SEEN]; // the last sequence received in each place, plus 1
 };
 
+static bool queue(const struct sender* self, const struct packet_address* to, const uint8_t* payload, size_t length)
+{
+    switch (self->kind)
+    {
+        case AF_XDP_SOCKET:
+            return xsk_queue(self->transport, self->port, to, payload, length);
+#ifdef WITH_DPDK
+        case DPDK:
+            return dpdk_queue(self->transport, to, payload, length);
+#endif
+        default: // a system call for each, as a burst is not what the kernel's socket is here for
+            return self->transport->send(self->transport, to, payload, length);
+    }
+}
+
+static void flush(const struct sender* self)
+{
+    if (self->kind == AF_XDP_SOCKET)
+    {
+        xsk_flush(self->transport);
+    }
+#ifdef WITH_DPDK
+    if (self->kind == DPDK)
+    {
+        dpdk_flush(self->transport);
+    }
+#endif
+}
+
 static void on_ping(void* context, const struct packet_address* from, const struct packet_address* to, uint8_t* payload,
                     size_t length)
 {
@@ -90,9 +131,15 @@ static void on_ping(void* context, const struct packet_address* from, const stru
     {
         return;
     }
-    if (state->transport->send(state->transport, from, payload, length))
+    if (queue(&state->sender, from, payload, length))
     {
         ++state->replied;
+        state->queued = true;
+        if (!state->burst)
+        {
+            flush(&state->sender);
+            state->queued = false;
+        }
     }
     else
     {
@@ -138,19 +185,26 @@ static void on_pong(void* context, const struct packet_address* from, const stru
     }
 }
 
-static void run_pong(struct transport* transport)
+static void run_pong(const struct sender* sender, bool burst)
 {
-    struct pong_state state = { .transport = transport };
+    struct transport* transport = sender->transport;
+    struct pong_state state = { .sender = *sender, .burst = burst };
     printf("pong: ready\n");
     while (running)
     {
         transport->poll(transport, on_ping, &state);
+        if (state.queued)
+        {
+            flush(sender);
+            state.queued = false;
+        }
     }
     printf("pong: replied %llu, refused %llu\n", (unsigned long long)state.replied, (unsigned long long)state.refused);
 }
 
-static void run_ping(struct transport* transport, const struct arguments* arguments)
+static void run_ping(const struct sender* sender, const struct arguments* arguments)
 {
+    struct transport* transport = sender->transport;
     static struct ping_state state;
     uint8_t payload[MAX_PAYLOAD] = { 0 };
     const uint64_t start = now_ns();
@@ -168,8 +222,10 @@ static void run_ping(struct transport* transport, const struct arguments* argume
         bool send;
         if (arguments->rate)
         {
-            // Open loop: a ping is timed from when it was due, so a stall counts for every ping due during it.
-            due = start + (uint64_t)((__uint128_t)sent * 1000000000ull / arguments->rate);
+            // Open loop: a ping is timed from when it was due, so a stall counts for every ping due during it. All of a
+            // burst are due with its first.
+            const uint64_t first = sent - sent % arguments->burst;
+            due = start + (uint64_t)((__uint128_t)first * 1000000000ull / arguments->rate);
             send = now >= due;
         }
         else
@@ -183,17 +239,17 @@ static void run_ping(struct transport* transport, const struct arguments* argume
         }
         if (send)
         {
-            message.sequence = sent;
-            message.due_ns = due;
-            memcpy(payload, &message, sizeof(message));
-            if (transport->send(transport, &arguments->peer, payload, arguments->size))
+            bool queued;
+            do
             {
-                ++sent;
-            }
-            else
-            {
-                ++refused;
-            }
+                message.sequence = sent;
+                message.due_ns = due;
+                memcpy(payload, &message, sizeof(message));
+                queued = queue(sender, &arguments->peer, payload, arguments->size);
+                sent += queued;
+                refused += !queued;
+            } while (queued && sent % arguments->burst); // the rest of a burst that is refused stays due
+            flush(sender);
         }
         transport->poll(transport, on_pong, &state);
     }
@@ -218,6 +274,8 @@ static void usage(FILE* out)
           "  --copy auto|on|off    xdp: off requires zero-copy (default auto)\n"
           "  --generic-xdp         xdp: for drivers without XDP; slow\n"
           "  --busy-poll USEC      poll the driver from this thread instead of waiting for interrupts\n"
+          "  --burst N             send N at a time, 64 at the most, and tell the card once; a pong with more than 1\n"
+          "                        answers all that it finds at once (default 1; udp: still one by one)\n"
 #ifdef WITH_DPDK
           "for --transport dpdk, which takes no --interface and needs --peer-mac to ping:\n"
           "  --device DEVICE       a PCI address, or a virtual device such as net_af_packet0,iface=veth0\n"
@@ -301,6 +359,7 @@ static struct arguments parse_arguments(int argc, char** argv)
                                              { "busy-poll", required_argument, NULL, 'b' },
                                              { "peer", required_argument, NULL, 'a' },
                                              { "peer-mac", required_argument, NULL, 'm' },
+                                             { "burst", required_argument, NULL, 'n' },
                                              { "rate", required_argument, NULL, 'r' },
                                              { "seconds", required_argument, NULL, 's' },
                                              { "warmup", required_argument, NULL, 'w' },
@@ -314,7 +373,8 @@ static struct arguments parse_arguments(int argc, char** argv)
                                    .peer.port = htons(40100),
                                    .seconds = 10,
                                    .warmup_seconds = 2,
-                                   .size = 100 };
+                                   .size = 100,
+                                   .burst = 1 };
     int option;
     while ((option = getopt_long(argc, argv, "h", options, NULL)) != -1)
     {
@@ -366,6 +426,9 @@ static struct arguments parse_arguments(int argc, char** argv)
                 parse_mac(optarg, arguments.peer.mac);
                 arguments.has_peer_mac = true;
                 break;
+            case 'n':
+                arguments.burst = parse_number("--burst", optarg, 1, MOST_BURST);
+                break;
             case 'r':
                 arguments.rate = parse_number("--rate", optarg, 0, 100000000);
                 break;
@@ -394,6 +457,10 @@ static struct arguments parse_arguments(int argc, char** argv)
         exit(2);
     }
     arguments.ping = strcmp(argv[optind], "ping") == 0;
+    if (arguments.ping && arguments.burst > 1 && !arguments.rate)
+    {
+        fail("ping needs --rate with --burst");
+    }
     if (arguments.ping && !arguments.peer.ip)
     {
         fail("ping needs --peer");
@@ -466,18 +533,20 @@ int main(int argc, char** argv)
     stop_on_signals();
 
     struct transport* transport = open_transport(&arguments);
+    const struct sender sender = { transport, arguments.kind, arguments.transport.local_port };
     if (arguments.ping)
     {
         // Attaching a program can reset the link, so the peer is looked up after it.
-        if (arguments.kind == AF_XDP_SOCKET && !arguments.has_peer_mac && !resolve_mac(arguments.transport.interface, &arguments.peer))
+        if (arguments.kind == AF_XDP_SOCKET && !arguments.has_peer_mac &&
+            !resolve_mac(arguments.transport.interface, &arguments.peer))
         {
             fail("no MAC address found for the peer: give --peer-mac");
         }
-        run_ping(transport, &arguments);
+        run_ping(&sender, &arguments);
     }
     else
     {
-        run_pong(transport);
+        run_pong(&sender, arguments.burst > 1);
     }
     transport->report(transport);
     transport->close(transport);

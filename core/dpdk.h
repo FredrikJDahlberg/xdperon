@@ -12,7 +12,8 @@ extern "C" {
 
 struct dpdk_options
 {
-    const char* device;        // a PCI address, or a virtual device such as net_af_packet0,iface=veth0
+    const char* device;        // a PCI address, or a virtual device such as net_af_packet0,iface=veth0. Settings of
+                               // DPDK's driver may follow: 0000:00:06.0,large_llq_hdr=1
     const char* eal_arguments; // more for DPDK's rte_eal_init, separated by spaces, or NULL
     uint32_t local_ip;         // network byte order; the kernel no longer has one for the interface
     uint16_t local_port;       // network byte order
@@ -25,6 +26,11 @@ const char* dpdk_error(void);
 
 // The device, its driver and its MAC address, which its peers must be told: nothing here answers ARP.
 const char* dpdk_description(const struct transport* self);
+
+// Like send, but nothing need leave before dpdk_flush, which tells the card of all that is queued at once. What it has
+// no room for then stays queued, and goes with the next poll or flush.
+bool dpdk_queue(struct transport* self, const struct packet_address* to, const uint8_t* payload, size_t length);
+void dpdk_flush(struct transport* self);
 
 size_t dpdk_max_payload(const struct transport* self);
 

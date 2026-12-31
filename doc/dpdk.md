@@ -31,9 +31,10 @@ card's driver. On Ubuntu 24.04, which has DPDK 23.11, `make dpdk` also needs `li
 ```sh
 export DPDK=9b182be2ee4bf003c892e1312440e1e5d93eff2c
 export ENA_DRIVER="ena_linux_3.0.0 443c002ee8f2e195457414026880806d6a91a788"
-export CONFIGS="xdp dpdk" REPEATS=3
+export CONFIGS="xdp dpdk dpdk-large" REPEATS=3
 ec2/session.sh plan
 ec2/session.sh up && ec2/session.sh run
+BURST=16 RATES="1000000 2000000 3000000" SECONDS_EACH=4 ec2/session.sh run
 ec2/session.sh down
 ```
 
@@ -41,6 +42,15 @@ Each host then gets a second interface, in a subnet of its own, and everything i
 `ec2/host.sh` gives it to the kernel's driver or to DPDK, whichever the run needs, so all take the same way through the
 network. DPDK reaches the card through `igb_uio` with `wc_activate=1`, as ENA sends with less delay when its memory is
 mapped write-combined, which `vfio-pci` does not do by itself. `use_driver` in `ec2/host.sh` shows the steps by hand.
+
+- **`BURST`**, `--burst` of `xdperon-ping`, sends that many datagrams at a time and tells the card once, for AF_XDP and
+  DPDK alike. Without it each datagram is a write to the card of its own, which was what limited both at high rates. The
+  latencies then include the wait within a burst, so compare them only at the same burst.
+- **`dpdk-large`** is DPDK with the setting `large_llq_hdr=1` of its ENA driver. ENA takes the start of a packet with its
+  descriptor, 96 bytes by default, and fetches the rest from memory. With this it takes 224, and so all of a 100-byte
+  message, which is 142 with its headers. The kernel's driver has a setting of its own, which is left as it comes.
+
+Neither has been measured yet.
 
 ## What a transport for Aeron would still need
 

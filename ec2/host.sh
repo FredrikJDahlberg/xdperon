@@ -180,7 +180,7 @@ place_interrupts() {
 # The interface's settings for a configuration, set before every run so that none carries over.
 configure() {
     local usecs_rx usecs_tx adaptive defer=0 flush=0 busy_read=0 queues=1
-    if [[ "$1" == dpdk ]]; then
+    if [[ "$1" == dpdk || "$1" == dpdk-large ]]; then
         [[ -n "${PCI}" ]] || {
             echo "DPDK needs a second interface" >&2
             exit 2
@@ -229,9 +229,11 @@ configure() {
 }
 
 options() {
-    [[ "$1" == dpdk ]] || echo "--interface ${INTERFACE}"
+    [[ "$1" == dpdk* ]] || echo "--interface ${INTERFACE}"
     case "$1" in
         dpdk) echo "--transport dpdk --device ${PCI} --local-ip ${SECOND_ADDRESS%/*}" ;;
+        # Hands the card up to 224 bytes of a packet with its descriptor, and not 96: it need not fetch small ones then.
+        dpdk-large) echo "--transport dpdk --device ${PCI},large_llq_hdr=1 --local-ip ${SECOND_ADDRESS%/*}" ;;
         udp | udp-tuned | udp-read) echo "--transport udp" ;;
         udp-poll) echo "--transport udp --busy-poll 50" ;;
         xdp | xdp-2q) echo "--transport xdp" ;;
@@ -252,7 +254,7 @@ ping() {
     local config="$1"
     shift
     configure "${config}"
-    [[ "${config}" != dpdk ]] || PING="${DPDK_PING}"
+    [[ "${config}" != dpdk* ]] || PING="${DPDK_PING}"
     # Again during the warm-up: ENA resets its settings when an XDP program is attached.
     { sleep 1 && configure "${config}" && settings; } &
     # shellcheck disable=SC2046 # a list of options
@@ -264,7 +266,7 @@ pong() {
     local config="$1"
     shift
     configure "${config}"
-    [[ "${config}" != dpdk ]] || PING="${DPDK_PING}"
+    [[ "${config}" != dpdk* ]] || PING="${DPDK_PING}"
     rm -f "${LOG}" # or the last run's "ready" would do
     # shellcheck disable=SC2046
     setsid taskset -c "${CORE}" "${PING}" pong $(options "${config}") "$@" \

@@ -11,6 +11,7 @@
 #
 #   TYPE=c6in.8xlarge  CORES=16  AZ=us-east-1a  MINUTES=45 (the instances terminate themselves after this)
 #   RATES="100000"  REPEATS=5  SECONDS_EACH=10  CONFIGS="udp udp-tuned udp-poll xdp xdp-poll"
+#   BURST=1            for `run`: sends so many at a time, on both hosts
 #   ENA_DRIVER="ena_linux_3.0.0 443c002ee8f2e195457414026880806d6a91a788"   a release and commit of Amazon's driver to
 #                      build and load at `up`, for zero-copy (default: the kernel's own)
 #   ALLOW_COPY=1       run even where the driver has no zero-copy
@@ -20,8 +21,8 @@
 #   CONTENTS_CONFIGS="aeron-xdp"
 #   The configurations xdp-2q and aeron-xdp-2q give the interface two queues; all others have one.
 #   DPDK=<commit>      a commit of DPDK's kernel modules (dpdk.org/git/dpdk-kmods) to build at `up`, for the
-#                      configuration dpdk of `run`. Each host then has a second interface, and all is measured on that:
-#                      DPDK takes it from the kernel, and ssh needs the first
+#                      configurations dpdk and dpdk-large of `run`. Each host then has a second interface, and all is
+#                      measured on that: DPDK takes it from the kernel, and ssh needs the first
 #   BASE=<commit>      builds that version of the transport too, at `up`, for the configuration aeron-xdp-base
 set -euo pipefail
 
@@ -38,6 +39,7 @@ AERON_CONFIGS="${AERON_CONFIGS:-aeron-udp aeron-read aeron-dedicated aeron-dedic
 STREAM="${STREAM:-20000000}"
 LIMITS="${LIMITS:-aeron-xdp:4000000:100000 aeron-udp:800000:40000}"
 CLIMBS="${CLIMBS:-3}"
+BURST="${BURST:-1}"
 CONTENTS="${CONTENTS:-20000000}"
 CONTENTS_CONFIGS="${CONTENTS_CONFIGS:-aeron-xdp}"
 
@@ -242,8 +244,8 @@ set_up() { # set_up <public address> <the second interface's MAC address, or not
 
 # run_one <config> <rate> <file> [more options]: one measurement, appended to the file.
 run_one() {
-    local config="$1" rate="$2" file="$3" options="${4:-}" peer="--peer ${PONG_IP}"
-    [[ "${config}" != dpdk ]] || peer="${peer} --peer-mac ${PONG_MAC}" # DPDK has no kernel to look it up
+    local config="$1" rate="$2" file="$3" options="--burst ${BURST} ${4:-}" peer="--peer ${PONG_IP}"
+    [[ "${config}" != dpdk* ]] || peer="${peer} --peer-mac ${PONG_MAC}" # DPDK has no kernel to look it up
     on "${PONG_HOST}" "sudo xdperon/ec2/host.sh pong ${config} ${options}"
     echo "== ${config} ${rate}" >>"${file}"
     local status=0
@@ -255,12 +257,13 @@ run_one() {
 
 run() {
     load_state
-    [[ " ${CONFIGS} " != *" dpdk "* || -n "${DPDK_COMMIT:-}" ]] ||
+    [[ "${CONFIGS}" != *dpdk* || -n "${DPDK_COMMIT:-}" ]] ||
         die "this session has no second interface for DPDK: set DPDK at up"
     local file
     file="${WORK}/results-$(date -u +%Y%m%dT%H%M%SZ).txt"
     {
-        echo "# ${TYPE} ${AZ} ${VERSIONS:-}${DPDK_COMMIT:+, on a second interface, DPDK modules ${DPDK_COMMIT}}"
+        echo "# ${TYPE} ${AZ} ${VERSIONS:-}, bursts of ${BURST}"
+        [[ -z "${DPDK_COMMIT:-}" ]] || echo "# on a second interface, DPDK's modules ${DPDK_COMMIT}"
         on "${PING_HOST}" "sudo xdperon/ec2/host.sh describe"
     } >"${file}"
 
@@ -460,5 +463,5 @@ down() {
 
 case "${1:-}" in
     plan | up | run | aeron | limit | contents | down) "$1" ;;
-    *) sed -n '2,27s/^# \{0,1\}//p' "$0" && exit 2 ;;
+    *) sed -n '2,28s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac

@@ -18,7 +18,7 @@ enum
 {
     DESCRIPTORS = 2048, // fewer when the driver has a lower limit
     BATCH = 64,
-    SPARE_BUFFERS = 2 * BATCH,
+    SPARE_BUFFERS = 4 * BATCH, // received, queued to send, and in the pool's cache
     MTU = 1500,
     IP_AND_UDP_LENGTH = 28,
     MOST_ARGUMENTS = 32
@@ -32,6 +32,8 @@ struct dpdk_transport
     bool started;
     uint16_t port; // DPDK's number of the interface
     struct rte_mempool* pool;
+    struct rte_mbuf* queued[BATCH]; // to send, and not handed to the card yet
+    uint16_t queued_count;
     struct packet_address local;
     char description[160];
     uint64_t damaged;
@@ -55,9 +57,23 @@ const char* dpdk_error(void)
     return error_message;
 }
 
+void dpdk_flush(struct transport* base)
+{
+    struct dpdk_transport* self = (struct dpdk_transport*)base;
+    if (self->queued_count == 0)
+    {
+        return;
+    }
+    // This also takes back the buffers of what the card has sent.
+    const uint16_t sent = rte_eth_tx_burst(self->port, 0, self->queued, self->queued_count);
+    self->queued_count = (uint16_t)(self->queued_count - sent);
+    memmove(self->queued, self->queued + sent, self->queued_count * sizeof(self->queued[0]));
+}
+
 static void dpdk_poll(struct transport* base, transport_handler handler, void* context)
 {
     struct dpdk_transport* self = (struct dpdk_transport*)base;
+    dpdk_flush(base); // what there was no room for
     struct rte_mbuf* buffers[BATCH];
     const uint16_t received = rte_eth_rx_burst(self->port, 0, buffers, BATCH);
     for (uint16_t i = 0; i < received; ++i)
@@ -85,14 +101,18 @@ static void dpdk_poll(struct transport* base, transport_handler handler, void* c
     }
 }
 
-static bool dpdk_send(struct transport* base, const struct packet_address* to, const uint8_t* payload, size_t length)
+bool dpdk_queue(struct transport* base, const struct packet_address* to, const uint8_t* payload, size_t length)
 {
     struct dpdk_transport* self = (struct dpdk_transport*)base;
     if (length > MTU - IP_AND_UDP_LENGTH)
     {
         return false;
     }
-    struct rte_mbuf* buffer = rte_pktmbuf_alloc(self->pool);
+    if (self->queued_count == BATCH)
+    {
+        dpdk_flush(base);
+    }
+    struct rte_mbuf* buffer = self->queued_count < BATCH ? rte_pktmbuf_alloc(self->pool) : NULL;
     if (!buffer)
     {
         ++self->full;
@@ -103,13 +123,17 @@ static bool dpdk_send(struct transport* base, const struct packet_address* to, c
     const size_t frame_length = packet_write_headers(frame, &self->local, to, length);
     buffer->data_len = (uint16_t)frame_length;
     buffer->pkt_len = (uint32_t)frame_length;
-    // This also takes back the buffers of what the card has sent.
-    if (rte_eth_tx_burst(self->port, 0, &buffer, 1) != 1)
+    self->queued[self->queued_count++] = buffer;
+    return true;
+}
+
+static bool dpdk_send(struct transport* base, const struct packet_address* to, const uint8_t* payload, size_t length)
+{
+    if (!dpdk_queue(base, to, payload, length))
     {
-        rte_pktmbuf_free(buffer);
-        ++self->full;
         return false;
     }
+    dpdk_flush(base);
     return true;
 }
 
@@ -133,6 +157,7 @@ static void dpdk_report(struct transport* base)
 static void dpdk_close(struct transport* base)
 {
     struct dpdk_transport* self = (struct dpdk_transport*)base;
+    rte_pktmbuf_free_bulk(self->queued, self->queued_count);
     if (self->started)
     {
         rte_eth_dev_stop(self->port);
