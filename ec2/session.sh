@@ -7,6 +7,7 @@
 #   ec2/session.sh aeron    Aeron over each transport: round trips at each rate, then one stream as fast as it goes
 #   ec2/session.sh limit    climbs from a rate in small steps until Aeron falls behind, for each of LIMITS
 #   ec2/session.sh contents compares every byte of Aeron's messages over AF_XDP, both ways; checks the counters
+#   ec2/session.sh harness  Adaptive's own echo benchmark over each transport, run by their scripts
 #   ec2/session.sh down     removes what `up` created, but for its placement group, which is free
 #
 #   TYPE=c6in.8xlarge  CORES=16  AZ=us-east-1a  MINUTES=45 (the instances terminate themselves after this)
@@ -19,6 +20,9 @@
 #   LIMITS="aeron-xdp:4000000:100000 aeron-udp:800000:40000"   configuration, first rate, step   CLIMBS=3
 #   CONTENTS_CONFIGS="aeron-xdp"
 #   The configurations xdp-2q and aeron-xdp-2q give the interface two queues; all others have one.
+#   HARNESS=<archive>  Adaptive's benchmarks (github.com/aeron-io/benchmarks), as their `gradlew deployTar` builds them,
+#                      to set up at `up` for `harness`. Needs AERON too. Tested with their commit 53577e1
+#   HARNESS_CONFIGS="harness-java harness-udp harness-xdp"  HARNESS_RATES="100K 1M"  HARNESS_BYTES=288  WARMUP=10
 #   BASE=<commit>      builds that version of the transport too, at `up`, for the configuration aeron-xdp-base
 set -euo pipefail
 
@@ -36,6 +40,10 @@ STREAM="${STREAM:-20000000}"
 LIMITS="${LIMITS:-aeron-xdp:4000000:100000 aeron-udp:800000:40000}"
 CLIMBS="${CLIMBS:-3}"
 CONTENTS="${CONTENTS:-20000000}"
+HARNESS_CONFIGS="${HARNESS_CONFIGS:-harness-java harness-udp harness-xdp}"
+HARNESS_RATES="${HARNESS_RATES:-100K 1M}"
+HARNESS_BYTES="${HARNESS_BYTES:-288}"
+WARMUP="${WARMUP:-10}"
 CONTENTS_CONFIGS="${CONTENTS_CONFIGS:-aeron-xdp}"
 
 NAME=xdperon
@@ -109,6 +117,7 @@ up() {
     [[ ! -s "${STATE}" ]] || die "a session exists already: run down first (${STATE})"
     [[ -z "${BASE:-}" ]] || git -C "${ROOT}" rev-parse --quiet --verify "${BASE}^{commit}" >/dev/null ||
         die "no commit ${BASE}"
+    [[ -z "${HARNESS:-}" || -n "${AERON:-}" && -s "${HARNESS}" ]] || die "HARNESS needs AERON, and to be a file"
     mkdir -p "${WORK}"
     rm -f "${WORK}/key" "${WORK}/known_hosts"
     local ami my_ip
@@ -163,6 +172,12 @@ up() {
     wait "${first}" || failed="${WORK}/setup-ping.log"
     wait "${second}" || failed="${failed} ${WORK}/setup-pong.log"
     [[ -z "${failed}" ]] || die "set-up failed: ${failed}"
+    if [[ -n "${HARNESS:-}" ]]; then
+        local key
+        key="$(on "${PING_HOST}" "sudo xdperon/ec2/host.sh harness-key")"
+        both "harness-trust ${key}"
+        remember HARNESS_READY 1
+    fi
     echo "ready: ${PING_HOST} and ${PONG_HOST}"
 }
 
@@ -199,6 +214,9 @@ set_up() { # set_up <public address>
         on "$1" 'mkdir -p xdperon/base && tar -C xdperon/base -xf -'
     on "$1" "sudo xdperon/ec2/host.sh aeron-setup ${AERON}"
     on "$1" "sudo xdperon/ec2/host.sh transport"
+    [[ -n "${HARNESS:-}" ]] || return 0
+    on "$1" 'cat >benchmarks.tar' <"${HARNESS}"
+    on "$1" "sudo xdperon/ec2/host.sh harness-setup /home/ubuntu/benchmarks.tar"
 }
 
 # run_one <config> <rate> <file> [more options]: one measurement, appended to the file.
@@ -375,6 +393,36 @@ contents_of() { # contents_of <config>
     echo "results: ${file}"
 }
 
+harness() {
+    load_state
+    [[ -n "${HARNESS_READY:-}" ]] || die "this session has not got the benchmarks: set HARNESS at up"
+    local file repeat rate config configs
+    file="${WORK}/harness-$(date -u +%Y%m%dT%H%M%SZ).txt"
+    echo "# ${TYPE} ${AZ} ${VERSIONS:-}, ${HARNESS_BYTES} bytes" >"${file}"
+    for repeat in $(seq "${REPEATS}"); do
+        configs="${HARNESS_CONFIGS}" # and every second time backwards, as for `aeron`
+        ((repeat % 2)) || configs="$(tr ' ' '\n' <<<"${configs}" | sed '1!G;h;$!d')"
+        for rate in ${HARNESS_RATES}; do
+            for config in ${configs}; do
+                both "harness-prepare ${config}" >>"${file}.drivers" 2>&1 || die "${config} failed: ${file}.drivers"
+                echo "== ${config} ${rate}" | tee -a "${file}.drivers" >>"${file}"
+                on "${PING_HOST}" "sudo xdperon/ec2/host.sh harness ${config} ${rate} ${HARNESS_BYTES} ${WARMUP} \
+                    ${SECONDS_EACH} ${PONG_IP} ${PING_IP}" >>"${file}" 2>&1 || die "${config} failed: see ${file}"
+                both harness-log >>"${file}.drivers" 2>&1 || true
+                # Their script goes on after a driver or client that failed.
+                awk '/^== / {found = 0} /^#\[Max / {found = 1} END {exit !found}' "${file}" ||
+                    die "${config} gave no result: see ${file} and ${file}.drivers"
+                echo "${repeat}/${REPEATS} ${rate} ${config}"
+            done
+        done
+    done
+    # Their histograms, of which the text above is a print.
+    on "${PING_HOST}" "sudo tar -C /opt/aeron-benchmarks -czf - results" >"${file%.txt}.tar.gz"
+    echo
+    "${ROOT}/ec2/summary.py" "${file}"
+    echo "results: ${file}"
+}
+
 down() {
     load_state
     local ids="${PING_ID:-} ${PONG_ID:-}"
@@ -410,6 +458,6 @@ down() {
 }
 
 case "${1:-}" in
-    plan | up | run | aeron | limit | contents | down) "$1" ;;
-    *) sed -n '2,24s/^# \{0,1\}//p' "$0" && exit 2 ;;
+    plan | up | run | aeron | limit | contents | harness | down) "$1" ;;
+    *) sed -n '2,26s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac

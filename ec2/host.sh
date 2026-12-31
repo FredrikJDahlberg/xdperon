@@ -15,6 +15,11 @@
 #   host.sh aeron-publish <pong's address> <messages> <bytes>
 #   host.sh aeron-content send|check <arguments of test/content.c>
 #   host.sh aeron-counters-check                   prints xdperon's counters; fails if they tell of trouble
+#   host.sh harness-setup <archive>                Adaptive's benchmarks, as built by their deployTar
+#   host.sh harness-key | harness-trust <key>      lets their script on one host reach both by ssh, as root
+#   host.sh harness-prepare <config>               for the media driver that their script starts next
+#   host.sh harness-log                            what that driver's settings were, and what it printed
+#   host.sh harness <config> <rate> <bytes> <warm-up seconds> <seconds> <pong's address> <this address>
 #   host.sh aeron-stop                             ends all of Aeron and prints the driver's output
 set -euo pipefail
 
@@ -25,6 +30,7 @@ LOG=/run/xdperon-pong.log
 AERON=/usr/local/src/aeron
 AERON_LOG=/run/xdperon-aeron.log
 AERON_CLIENT_CORE=8 # 5 to 7 are the driver's
+HARNESS=/opt/aeron-benchmarks
 export AERON_DIR=/dev/shm/xdperon
 [[ ! -f /run/xdperon-interface ]] || INTERFACE="$(cat /run/xdperon-interface)"
 
@@ -76,8 +82,8 @@ configure() {
     adaptive="$(awk '/^Adaptive RX:/ {print $3}' /run/xdperon-coalescing)"
     case "$1" in
         udp) ;;
-        udp-tuned | udp-poll | xdp | xdp-2q | xdp-poll | xdp-copy | aeron-udp | aeron-dedicated | aeron-xdp | \
-            aeron-xdp-2q | aeron-xdp-base)
+        udp-tuned | udp-poll | xdp | xdp-2q | xdp-poll | xdp-copy | aeron-udp | aeron-dedicated | \
+            aeron-java | aeron-xdp | aeron-xdp-2q | aeron-xdp-base)
             usecs_rx=0 usecs_tx=0 adaptive=off
             ;;
         udp-read | aeron-read | aeron-dedicated-read)
@@ -313,11 +319,84 @@ aeron-stop() {
     cat "${AERON_LOG}"
 }
 
+# Adaptive's benchmarks (github.com/aeron-io/benchmarks), run by their own scripts. Only the driver that these start is
+# ec2/harness-aeronmd in place of Aeron's, which adds the transport to it when the configuration has one.
+harness-setup() {
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get install -y -q --no-install-recommends hwloc jq numactl openjdk-17-jdk-headless openssh-client procps
+    mkdir -p "${HARNESS}"
+    tar -C "${HARNESS}" -xf "$1"
+    ln -sf "${PWD}/ec2/harness-aeronmd" "${HARNESS}/scripts/aeron/aeronmd"
+}
+
+harness-key() {
+    install -d -m 700 /root/.ssh
+    [[ -s /root/.ssh/harness ]] || ssh-keygen -q -t ed25519 -N '' -C harness -f /root/.ssh/harness
+    cat /root/.ssh/harness.pub
+}
+
+harness-trust() {
+    install -d -m 700 /root/.ssh
+    echo "$*" >>/root/.ssh/authorized_keys
+}
+
+harness-prepare() {
+    configure "${1/#harness/aeron}"
+    echo "$1" >/run/xdperon-harness
+    rm -rf /dev/shm/aeron
+    setsid "$0" harness-settle "${1/#harness/aeron}" >/run/xdperon-harness.log 2>&1 </dev/null &
+}
+
+# ENA resets its settings when an XDP program is attached, which is when the driver starts: set again in the warm-up.
+harness-settle() {
+    for _ in $(seq 600); do
+        [[ ! -s /dev/shm/aeron/cnc.dat ]] || break
+        sleep 0.1
+    done
+    sleep 2
+    configure "$1"
+    settings
+    local thread driver # not the shells and ssh that have its name in their commands
+    driver="$(pgrep -xn aeronmd || pgrep -fn '^[^ ]*/java .*io.aeron.driver.MediaDriver')"
+    for thread in "/proc/${driver}"/task/*; do
+        echo "thread $(<"${thread}/comm"): $(taskset -cp "${thread##*/}" | sed 's/.*: /cores /')"
+    done
+}
+
+# What the last run left on this host: the settings and threads as they were, and what the server's side printed.
+harness-log() {
+    cat /run/xdperon-harness.log
+    grep -shE '^(xdp|aeron):|ERROR|WARN' /tmp/benchmarks-server.log || true
+}
+
+harness() { # harness <config> <rate> <bytes> <warm-up seconds> <seconds> <pong's address> <this address>
+    local driver=c java cores side
+    [[ "$1" != harness-java ]] || driver=java
+    java="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
+    # The conductor's, sender's, receiver's and client's cores, and those for the rest.
+    read -r -a cores <<<"${HARNESS_CORES:-7 5 6 8 9-$(($(nproc) - 1))}"
+    for side in CLIENT SERVER; do
+        export "SSH_${side}_USER=root" "SSH_${side}_KEY_FILE=/root/.ssh/harness" "${side}_JAVA_HOME=${java}" \
+            "${side}_BENCHMARKS_PATH=${HARNESS}" "${side}_CPU_NODE=0" "${side}_DRIVER_CONDUCTOR_CPU_CORE=${cores[0]}" \
+            "${side}_DRIVER_SENDER_CPU_CORE=${cores[1]}" "${side}_DRIVER_RECEIVER_CPU_CORE=${cores[2]}" \
+            "${side}_NON_ISOLATED_CPU_CORES=${cores[4]}" "${side}_AERON_DPDK_GATEWAY_IPV4_ADDRESS=" \
+            "${side}_AERON_DPDK_LOCAL_IPV4_ADDRESS=" "${side}_SOURCE_CHANNEL=aeron:udp?endpoint=$7:13100|interface=$7/24" \
+            "${side}_DESTINATION_CHANNEL=aeron:udp?endpoint=$6:13000|interface=$6/24"
+    done
+    export CLIENT_LOAD_TEST_RIG_MAIN_CPU_CORE="${cores[3]}" SERVER_ECHO_CPU_CORE="${cores[3]}" \
+        SSH_CLIENT_NODE="$7" SSH_SERVER_NODE="$6" RUNS=1 MESSAGE_RATE="$2" MESSAGE_LENGTH="$3" \
+        WARMUP_ITERATIONS="$4" ITERATIONS="$5"
+    unset AERON_DIR # theirs is /dev/shm/aeron
+    "${HARNESS}/scripts/aeron/remote-echo-benchmarks" --client-drivers "${driver}" --server-drivers "${driver}" \
+        --context "$1" --download-dir "${HARNESS}/results"
+}
+
 command="$1"
 shift
 case "${command}" in
     aeron-setup | aeron-driver | aeron-pong | aeron-ping | aeron-subscribe | aeron-publish | aeron-content | \
-        aeron-counters-check | aeron-stop)
+        aeron-counters-check | aeron-stop | harness-setup | harness-key | harness-trust | harness-prepare | \
+        harness-settle | harness-log | harness)
         "${command}" "$@"
         ;;
     driver | setup | transport | ping | pong | stop | describe) "${command}" "$@" ;;

@@ -16,6 +16,16 @@ for line in open(sys.argv[1], encoding="utf-8"):
         streams.setdefault(key[1], []).append(float(match[1]))
     elif key and (match := re.match(r"ping: sent (\d+)(?: of \d+)?, lost (\d+)", line)):
         lost[key] = lost.get(key, 0) + int(match[2])
+    elif key and line.startswith("Histogram ["):  # of Adaptive's benchmarks
+        histogram = []
+    elif key and (match := re.match(r" *([\d.]+) (0\.\d+|1\.0+) +\d+", line)):
+        histogram.append((float(match[2]), float(match[1])))
+    elif key and line.startswith("#[Max "):
+        # The first of its steps at or above each percentile: 99.06 for p99, 99.902 for p99.9.
+        runs.setdefault(key, []).append([next(v for q, v in histogram if q >= p) for p in (0.5, 0.99, 0.999)])
+    elif key and (match := re.search(r"expected to send ([\d,]+) .* only ([\d,]+)|expected ([\d,]+) vs received ([\d,]+)", line)):
+        wanted, got = (int(value.replace(",", "")) for value in match.groups() if value)
+        lost[key] = lost.get(key, 0) + wanted - got
     elif key and line.startswith("latency us:"):
         runs.setdefault(key, []).append([float(value) for value in re.findall(r"(?:p[\d.]+|max) ([\d.]+)", line)])
 
