@@ -6,4 +6,4 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
-RUN make clean all unit build/socket
+RUN make clean all unit build/socket build/datagrams
