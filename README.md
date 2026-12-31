@@ -116,6 +116,15 @@ interface is `core/transport.h`; the eBPF program is inside the library. A progr
 cc -I core program.c build/libxdperon.a -lxdp -lbpf
 ```
 
+`examples/datagrams.c` is a whole program: one side sends back what it gets, the other sends a text and waits for it.
+Each needs a host of its own:
+
+```sh
+make build/datagrams
+sudo build/datagrams ens5 40200                            # on 10.0.0.12
+sudo build/datagrams ens5 40201 10.0.0.12 40200 "a text"   # on the other host
+```
+
 - **It carries datagrams and no more**: nothing is sent again, put in order or slowed down for the receiver.
 - **One thread polls and sends.** Only adding and removing ports is safe from others. Which core it runs on is the
   program's to choose.

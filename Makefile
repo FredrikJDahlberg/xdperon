@@ -35,6 +35,10 @@ $(CORE_LIBRARY): $(CORE:%=$(BUILD)/core/%.o)
 $(BUILD)/xdperon-ping: $(SOURCES) $(wildcard src/*.h) $(CORE_HEADERS) $(CORE_LIBRARY)
 	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE $(SOURCES) $(CORE_LIBRARY) -o $@ -lxdp -lbpf
 
+# The example of a program on the core alone.
+$(BUILD)/datagrams: examples/datagrams.c $(CORE_HEADERS) $(CORE_LIBRARY)
+	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE examples/datagrams.c $(CORE_LIBRARY) -o $@ -lxdp -lbpf
+
 # The transport for Aeron's C driver, and a client to measure it. AERON is an Aeron source tree, of the release that the
 # driver is, and AERON_BUILD where CMake built it.
 AERON ?= ../aeron
@@ -86,7 +90,8 @@ unit: | $(BUILD)
 
 check: unit
 	docker build -t xdperon:local .
-	docker run --rm --privileged xdperon:local test/namespaces.sh build/xdperon-ping build/socket
+	docker run --rm --privileged xdperon:local test/namespaces.sh build/xdperon-ping build/socket \
+		build/datagrams
 
 clean:
 	rm -rf $(BUILD)

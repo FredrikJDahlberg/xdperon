@@ -4,8 +4,9 @@
 # Needs root: `make check` runs it in a container.
 set -euo pipefail
 
-PING="${1:?usage: namespaces.sh <xdperon-ping> <socket test>}"
+PING="${1:?usage: namespaces.sh <xdperon-ping> <socket test> <datagrams example>}"
 SOCKET="${2:?no socket test given}"
+DATAGRAMS="${3:?no datagrams example given}"
 OUT="$(mktemp -d)"
 PONG=
 
@@ -71,6 +72,23 @@ run "xdp ping, udp pong"      "--transport udp"                 "--transport xdp
 run "udp ping, xdp pong"      "--transport xdp"                 "--transport udp"
 run "xdp, 1458 bytes"         "--transport xdp"                 "--transport xdp --size 1458"
 run "xdp, 24 bytes"           "--transport xdp"                 "--transport xdp --size 24"
+
+# The example of a program on the library alone.
+rm -f "${OUT}"/*
+ip netns exec xdperon-b "${DATAGRAMS}" veth-b 40200 >"${OUT}/echo" 2>&1 &
+PONG=$!
+for _ in $(seq 50); do
+    grep -q ready "${OUT}/echo" && break
+    sleep 0.1
+done
+grep -q ready "${OUT}/echo" || fail "example: the answering side did not start"
+ip netns exec xdperon-a "${DATAGRAMS}" veth-a 40201 10.99.0.2 40200 "a text" >"${OUT}/ask" 2>&1 ||
+    fail "example: no answer"
+kill "${PONG}"
+wait "${PONG}" || fail "example: the answering side's exit"
+PONG=
+grep -qE '^sent back [1-9][0-9]* datagrams$' "${OUT}/echo" || fail "example: nothing was sent back"
+printf '%-28s %s\n' "example" "$(tail -n 1 "${OUT}/ask")"
 
 # A program already on the interface must be left alone.
 ip netns exec xdperon-b "${PING}" pong --interface veth-b --transport xdp >"${OUT}/pong" 2>&1 &
