@@ -43,7 +43,8 @@ The ranges of the three runs:
 ### What to expect from one start to the next
 
 Latency at 1M a second differs between starts of Aeron, over UDP as well as over AF_XDP, and between pairs of hosts.
-That does not come from xdperon: UDP does not use it, and is affected more. All points to the platform that both run on.
+That does not come from xdperon: UDP does not use it, and is affected more. In a later test, ordinary pings between the
+hosts, outside Aeron, became slow at the same time as xdperon did, so it lies in the hosts or the network between them.
 In the three sets of starts below, each on a pair of hosts of its own, p50 in µs:
 
 | | C driver, UDP | C driver, AF_XDP with xdperon |
@@ -56,11 +57,23 @@ In the three sets of starts below, each on a pair of hosts of its own, p50 in µ
 
 - **xdperon is the steadier of the two**, and its usual latency is about half of UDP's on every pair. In its one slow
   start it was as slow as UDP is in a slow one, 88 µs. Another four starts were at 31 to 32 µs where 25 was usual.
-- **A start keeps its level**, good or bad, for as long as was measured: up to 60 s after 30 s of warm-up. So measure the
-  latency after starting, and start again if it is not the usual one.
+- **In the later test xdperon fell behind too**, in the last 2 of 23 starts on another pair, with a p50 of 131 and
+  50 ms. The pings were slow then as well.
+- **A start mostly keeps its level**, good or bad, for as long as was measured: up to 60 s after 30 s of warm-up. Starting
+  again may help, but it did not in the later test, where the next start was slow too.
 - **Compare only what ran on the same hosts, in turns**, with many short starts rather than one long run.
 - xdperon dropped nothing, neither for damage nor for want of room: on the echo host in all these starts, and on the
   client, whose counters were read from the second set on. It verifies the checksums of all that arrives.
+
+**Where latency matters on EC2:**
+
+- **Measure the latency after starting**, at the real load, and compare it with what is usual between those hosts.
+- **Keep a light ping over ordinary UDP running beside the system**, between the same hosts, and note its usual level. If
+  it slows down too, look at the hosts or the network. If it does not, look at Aeron and the application.
+- **If both are slow, try other hosts** rather than only starting again. To see whether AWS's limits are at work, compare
+  `ethtool -S <interface> | grep allowance_exceeded` from before and after, on both hosts.
+- **Consider whole machines**, the largest size or `.metal`, or hardware of your own: on smaller sizes other customers
+  may share the machine and its network card. Whether that prevents the slow periods was not tested.
 
 The rest of this section is how this was found, and what has been ruled out as the cause.
 
@@ -173,7 +186,7 @@ and was not isolated. Each setting took turns with the present ones on the same 
 
 What decides the level is not known; the next test rules out page faults. As the usual level on one pair of hosts is the
 slower one on another, for nearly all of 30 starts, the hosts, their cards or the network between them are the likeliest.
-That was not tested further, for instance with other ports, as another path may be taken for them, or on bare metal.
+Other ports, for which another path may be taken, were tested [later](#pings-beside-it); bare metal was not.
 
 It did not come back between two containers on a Mac, without zero-copy, in 20 starts over UDP at 1M and 10 over AF_XDP
 at 500k.
@@ -194,6 +207,34 @@ and was ended early, by choice:
   in the last 10 s, and the start of 60.1 µs had no more than the others. At most one page in a start came from a disk.
 - **Over UDP, taking the memory at the start looks better**, by 2 µs at p50 and 13 µs at p99, and no start was slow. Eleven
   starts are too few to say that it prevents slow ones. Over AF_XDP it changes nothing that matters.
+
+### Pings beside it
+
+To see whether a slow start is slow for its ports only or for all traffic, `ec2/session.sh ports` gives each start of
+Aeron over AF_XDP a source port of its own. Beside it, on a core of its own, `ec2/ports.c` sends pings from 20 other ports
+over ordinary UDP, 2,000 a second in all. This was between two c6in.8xlarge, a smaller size than above, in one placement
+group. The first 8 s or so of each start are warm-up at 25,000 messages a second, and then come 10 s at 1M:
+
+| Starts | Aeron over AF_XDP at 1M, p50 | Pings during the warm-up, median | The fastest of them | Pings lost |
+| --- | --- | --- | --- | --- |
+| 1 to 19 | 25.3 to 26.3 µs | 24 µs | 20 µs | none |
+| 20 and 21 | 29.0 and 29.3 µs | 27 µs | 21 µs | none |
+| 22 and 23 | 131 and 50 ms | 44 and 45 µs | 38 µs | 12 and 13 %, at the full rate |
+
+A lost ping is one without an answer within 2 ms.
+
+- **All 20 ports became slow together**, and before the full load came. So it is not the path of one port, and neither
+  xdperon nor Aeron, which the pings do not use. Whether it is the network, or the card or machine under one of the
+  hosts, is not known. Another customer's load on shared hardware would fit, but was not shown.
+- **Ports matter, but little.** Two of the 20 were some 6 to 10 % slower than the middle one, by the medians of the
+  first 14 starts. In starts 20 and 21 these two rose by 10 µs, and the others by 2 to 3. That speaks for the network,
+  where ports can take different paths; in the last two starts all were alike.
+- **The port alone does not decide it.** Start 23 had the same port as start 21, with 50 ms instead of 29.3 µs.
+- **Both changes came between two starts**, so that restarting the driver has a part in it cannot be excluded. But the
+  level was about the same in the start after each change, so a restart did not end it.
+- The cores of the driver and the benchmark kept their clock speed, 3.5 GHz. AWS's limits were not read in this test.
+- It was to have repeated the slow ports and the usual ones, and ended early because of an error in the script, since
+  corrected. So how long the slow period lasted is not known.
 
 ### An earlier pair of hosts
 
