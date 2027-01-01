@@ -571,6 +571,11 @@ static bool open_queue(struct xsk_transport* self, struct queue* queue, const st
     {
         nanosleep(&(struct timespec){ .tv_nsec = 50000000 }, NULL);
     }
+    if (error == -ENOBUFS)
+    {
+        return failed("cannot lock the %zu MB of memory for %s queue %u: raise the limit, ulimit -l", queue->size >> 20,
+                      options->interface, queue->id);
+    }
     if (error)
     {
         return failed("cannot bind an AF_XDP socket to %s queue %u: %s", options->interface, queue->id,

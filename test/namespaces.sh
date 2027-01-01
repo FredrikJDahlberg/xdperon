@@ -100,6 +100,36 @@ if ip netns exec xdperon-b timeout 5 "${PING}" pong --interface veth-b --transpo
     fail "generic XDP with zero-copy was not refused"
 fi
 
+# An ordinary user with the capabilities of doc/ordinary-user.md, and then with too little memory that it may lock.
+# The limit counts all of the user's processes: 16 MB for each side.
+# as_user <bytes of locked memory> <namespace> <command...>: takes the place of the subshell it is called in, so that a
+# signal reaches the command.
+as_user() {
+    local memory="$1" space="$2" capabilities='-all,+net_admin,+bpf,+net_raw'
+    shift 2
+    exec ip netns exec "${space}" prlimit "--memlock=${memory}:${memory}" setpriv --reuid=65534 --regid=65534 \
+        --clear-groups --no-new-privs "--inh-caps=${capabilities}" "--ambient-caps=${capabilities}" \
+        "--bounding-set=${capabilities}" "$@"
+}
+rm -f "${OUT}"/*
+(as_user 33554432 xdperon-b "${PING}" pong --interface veth-b --transport xdp) >"${OUT}/pong" 2>&1 &
+PONG=$!
+for _ in $(seq 50); do
+    grep -q ready "${OUT}/pong" && break
+    sleep 0.1
+done
+(as_user 33554432 xdperon-a "${PING}" ping --interface veth-a --transport xdp --peer 10.99.0.2 --seconds 1 \
+    --warmup 1) >"${OUT}/ping" 2>&1 || fail "ordinary user: ping"
+kill "${PONG}"
+wait "${PONG}" || fail "ordinary user: pong's exit"
+PONG=
+grep -qE 'sent [1-9][0-9]*, lost 0, ' "${OUT}/ping" || fail "ordinary user: datagrams missing"
+printf '%-28s %s\n' "xdp, ordinary user" "$(grep latency "${OUT}/ping")"
+if (as_user 8388608 xdperon-b timeout 5 "${PING}" pong --interface veth-b --transport xdp) >"${OUT}/locked" 2>&1 ||
+    ! grep -q "cannot lock the 16 MB" "${OUT}/locked"; then
+    fail "the limit on locked memory was not named"
+fi
+
 # The example of a program on the library alone.
 rm -f "${OUT}"/*
 ip netns exec xdperon-b "${DATAGRAMS}" veth-b 40200 >"${OUT}/echo" 2>&1 &

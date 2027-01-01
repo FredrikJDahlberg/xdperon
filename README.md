@@ -92,7 +92,8 @@ sudo apt-get install clang gcc make libbpf-dev libxdp-dev linux-libc-dev
 make                      # build/xdperon-ping and build/libxdperon.a
 ```
 
-It needs root, for loading the XDP program, and Linux 5.11 or later for `--busy-poll` with AF_XDP.
+It needs root, or [three capabilities](doc/ordinary-user.md), for loading the XDP program, and Linux 5.11 or later for
+`--busy-poll` with AF_XDP.
 
 ## Measuring with xdperon-ping
 
@@ -159,6 +160,9 @@ sudo env AERON_DRIVER_DYNAMIC_LIBRARIES=$PWD/build/libxdperon_aeron.so \
     AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_MEDIA=xdperon_transport \
     AERON_THREADING_MODE=SHARED_NETWORK XDPERON_INTERFACE=ens5 aeronmd
 ```
+
+The driver need not run as root: [`doc/ordinary-user.md`](doc/ordinary-user.md) has a systemd service for an ordinary
+user with three capabilities. The applications need none.
 
 | Variable | Meaning |
 | --- | --- |
