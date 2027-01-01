@@ -375,7 +375,7 @@ harness-prepare() {
     configure "${1/#harness/aeron}"
     echo "$1" >/run/xdperon-harness
     rm -rf /dev/shm/aeron
-    setsid "$0" harness-settle "${1/#harness/aeron}" >/run/xdperon-harness.log 2>&1 </dev/null &
+    setsid "${PWD}/ec2/host.sh" harness-settle "${1/#harness/aeron}" >/run/xdperon-harness.log 2>&1 </dev/null &
 }
 
 # ENA resets its settings when an XDP program is attached, which is when the driver starts: set again in the warm-up.
@@ -405,7 +405,7 @@ harness() { # harness <config> <rate> <bytes> <warm-up seconds> <seconds> <pong'
     [[ "$1" != harness-java ]] || driver=java
     java="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
     # The conductor's, sender's, receiver's and client's cores, and those for the rest.
-    read -r -a cores <<<"${HARNESS_CORES:-7 5 6 8 9-$(($(nproc) - 1))}"
+    read -r -a cores <<<"${HARNESS_CORES:-7 5 6 8 9-$(($(getconf _NPROCESSORS_ONLN) - 1))}"
     for side in CLIENT SERVER; do
         export "SSH_${side}_USER=root" "SSH_${side}_KEY_FILE=/root/.ssh/harness" "${side}_JAVA_HOME=${java}" \
             "${side}_BENCHMARKS_PATH=${HARNESS}" "${side}_CPU_NODE=0" "${side}_DRIVER_CONDUCTOR_CPU_CORE=${cores[0]}" \
