@@ -59,9 +59,9 @@ over UDP with the C driver was slow as well, with 96.4 at p50. The cause is not 
 More than 90 % of the slow run's messages over AF_XDP took longer than 99 % of those in the good ones, and not one was
 as fast as their fastest. So whatever it was, it was there when the measuring began, after the warm-up.
 
-- Its threads were on the right cores, and xdperon dropped nothing. The side whose counters are kept sent 17.0 million
-  datagrams instead of 21.0 million, and received 28.2 million instead of 25.4 million. So the messages were bundled
-  otherwise, perhaps because a thread had fallen behind and kept sending in larger batches. That is a guess.
+- Its threads were on the right cores, and xdperon dropped nothing. The echo host sent 17.0 million datagrams
+  instead of 21.0 million, and the client 28.2 million instead of 25.4 million, for as many messages. So the messages
+  were bundled otherwise; what that says is under the next test.
 - It was not stolen CPU time: the four cores in use lost 20 ms at most in the 36 minutes since the start. AWS's limits
   on bandwidth and packets were never exceeded, the card dropped nothing that was for AF_XDP, and the kernel logged no
   errors.
@@ -99,14 +99,23 @@ own mark, 1.5 times the lowest, leaves out most of the slow ones over UDP.
   counting the collapsed ones. So its cause is probably in what the two share: Aeron, the benchmark or the hosts.
 - **Over AF_XDP it is much rarer**, 1 start in 30. That is too few to give a rate: anything up to about one in six fits.
   When it comes, AF_XDP is as slow as a slow start over UDP.
-- **It shows in the packets.** The slow start over AF_XDP sent 2.95 million on the logged host, where the 29 normal ones
-  sent 3.58 to 3.70, and received 4.89 million instead of 4.40 to 4.59. The slow run above differed by nearly
-  the same shares. So the two hosts settle into another rhythm, with messages bundled more one way and less the other.
+- **The echo host is probably the one that falls behind.** At most four of these messages fit in a datagram. Each host
+  sent the same 10.25 million messages, but in the slow start over AF_XDP the echo host put 3.5 into each datagram, where
+  it put 2.8 to 2.9 in the normal ones, and the client 2.1 instead of 2.2 to 2.3. A sender fills its datagrams when
+  messages are waiting, so a queue stood on the echo host and never cleared, and none did on the client. The slow run
+  above has the same: 3.5 instead of 2.9 on the echo host. These are totals of a run, which cannot say whether the
+  queue was before the echo program, in it or after it.
 - **The collapse is probably a full window.** At 1M a second, 6 ms are some 6,000 messages or 2 MB, and the benchmark
   sets Aeron's window and socket buffers to 2 MB. That was not checked.
 - Again no core in use lost more than 50 ms of CPU time, and no limit of AWS's was exceeded.
 
-What makes a start slow is not known. Only one host's counters are logged; both would show which side falls behind.
+What makes a start slow is not known. `starts` has since been made to sample both hosts' counters each second, and
+`ec2/samples.py` shows from them where messages wait. That has not been run on EC2 yet.
+
+It did not come back between two containers on a Mac (M1 Pro, a virtual machine, no zero-copy): none of 20 starts over
+UDP at 1M had it, nor of 10 over AF_XDP at 500k, the rate being lower as copying does not keep up with 1M there. One
+over UDP had a p50 of 82 µs instead of 8 to 11, but its p10 was that of the others, so it was stalls, which all of them
+had, and not a whole run that is slow. So it takes the real hosts to find the cause.
 
 ### An earlier pair of hosts
 

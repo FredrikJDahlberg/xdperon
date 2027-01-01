@@ -17,7 +17,8 @@
 #   host.sh aeron-counters-check                   prints xdperon's counters; fails if they tell of trouble
 #   host.sh harness-setup <archive>                Adaptive's benchmarks, as built by their deployTar
 #   host.sh harness-key | harness-trust <key>      lets their script on one host reach both by ssh, as root
-#   host.sh harness-prepare <config>               for the media driver that their script starts next
+#   host.sh harness-prepare <config> [sampled]     for the media driver that their script starts next
+#   host.sh harness-samples                        that driver's counters, each second of the run, when sampled
 #   host.sh harness-log                            what that driver's settings were, and what it printed
 #   host.sh harness <config> <rate> <bytes> <warm-up seconds> <seconds> <pong's address> <this address>
 #   host.sh aeron-stop                             ends all of Aeron and prints the driver's output
@@ -375,7 +376,9 @@ harness-prepare() {
     configure "${1/#harness/aeron}"
     echo "$1" >/run/xdperon-harness
     rm -rf /dev/shm/aeron
-    setsid "${PWD}/ec2/host.sh" harness-settle "${1/#harness/aeron}" >/run/xdperon-harness.log 2>&1 </dev/null &
+    rm -f /run/xdperon-samples
+    setsid "${PWD}/ec2/host.sh" harness-settle "${1/#harness/aeron}" "${2:-}" \
+        >/run/xdperon-harness.log 2>&1 </dev/null &
 }
 
 # ENA resets its settings when an XDP program is attached, which is when the driver starts: set again in the warm-up.
@@ -392,6 +395,25 @@ harness-settle() {
     for thread in "/proc/${driver}"/task/*; do
         echo "thread $(<"${thread}/comm"): $(taskset -cp "${thread##*/}" | sed 's/.*: /cores /')"
     done
+    [[ "${2:-}" != sampled ]] || sample "${driver}" >/run/xdperon-samples 2>&1
+}
+
+# sample <driver>: once a second until it ends, what the interface and Aeron have counted and how far each stage has
+# got. Runs on the cores that are left over, as all but the pinned threads do.
+sample() {
+    while kill -0 "$1" 2>/dev/null; do
+        echo "sample ${EPOCHREALTIME}"
+        echo "interface $(<"/sys/class/net/${INTERFACE}/statistics/tx_packets")" \
+            "$(<"/sys/class/net/${INTERFACE}/statistics/rx_packets")"
+        timeout 1 "${AERON}/build/binaries/AeronStat" -d /dev/shm/aeron -w false 2>/dev/null |
+            grep -E ' - (Bytes (sent|received)|NAKs|Retransmits|Status Mess|Sender flow|[A-Z][a-z]+ (max|work) cycle|(pub|snd|sub|rcv)-|xdperon: (datagrams|times))' ||
+            true
+        sleep 1
+    done
+}
+
+harness-samples() {
+    cat /run/xdperon-samples
 }
 
 # What the last run left on this host: the settings and threads as they were, and what the server's side printed.
@@ -427,7 +449,7 @@ shift
 case "${command}" in
     aeron-setup | aeron-driver | aeron-pong | aeron-ping | aeron-subscribe | aeron-publish | aeron-content | \
         aeron-counters-check | aeron-stop | harness-setup | harness-key | harness-trust | harness-prepare | \
-        harness-settle | harness-log | harness)
+        harness-settle | harness-log | harness-samples | harness)
         "${command}" "$@"
         ;;
     driver | setup | transport | ping | pong | stop | describe) "${command}" "$@" ;;

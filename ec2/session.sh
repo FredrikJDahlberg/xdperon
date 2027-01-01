@@ -8,7 +8,8 @@
 #   ec2/session.sh limit    climbs from a rate in small steps until Aeron falls behind, for each of LIMITS
 #   ec2/session.sh contents compares every byte of Aeron's messages over AF_XDP, both ways; checks the counters
 #   ec2/session.sh harness  Adaptive's own echo benchmark over each transport, run by their scripts
-#   ec2/session.sh starts   the same benchmark started afresh many times and run briefly, to find starts that stay slow
+#   ec2/session.sh starts   the same benchmark started afresh many times and run briefly, to find starts that stay slow.
+#                           Samples the counters of both hosts each second, to see where such a start falls behind
 #   ec2/session.sh down     removes what `up` created, but for its placement group, which is free
 #
 #   TYPE=c6in.8xlarge  CORES=16  AZ=us-east-1a  MINUTES=45 (the instances terminate themselves after this)
@@ -448,7 +449,8 @@ contents_of() { # contents_of <config>
 harness() { # harness [<name of the results>]
     load_state
     [[ -n "${HARNESS_READY:-}" ]] || die "this session has not got the benchmarks: set HARNESS at up"
-    local file repeat rate config configs
+    local file repeat rate config configs sampled=
+    [[ "${1:-}" != starts ]] || sampled=sampled # and not in `harness`, which is to be as Adaptive have it
     file="${WORK}/${1:-harness}-$(date -u +%Y%m%dT%H%M%SZ).txt"
     echo "# ${TYPE} ${AZ} ${VERSIONS:-}, ${HARNESS_BYTES} bytes" >"${file}"
     for repeat in $(seq "${REPEATS}"); do
@@ -456,11 +458,13 @@ harness() { # harness [<name of the results>]
         ((repeat % 2)) || configs="$(tr ' ' '\n' <<<"${configs}" | sed '1!G;h;$!d')"
         for rate in ${HARNESS_RATES}; do
             for config in ${configs}; do
-                both "harness-prepare ${config}" >>"${file}.drivers" 2>&1 || die "${config} failed: ${file}.drivers"
+                both "harness-prepare ${config} ${sampled}" >>"${file}.drivers" 2>&1 ||
+                    die "${config} failed: ${file}.drivers"
                 echo "== ${config} ${rate}" | tee -a "${file}.drivers" >>"${file}"
                 on "${PING_HOST}" "sudo xdperon/ec2/host.sh harness ${config} ${rate} ${HARNESS_BYTES} ${WARMUP} \
                     ${SECONDS_EACH} ${PONG_IP} ${PING_IP}" >>"${file}" 2>&1 || die "${config} failed: see ${file}"
                 both harness-log >>"${file}.drivers" 2>&1 || true
+                [[ -z "${sampled}" ]] || samples "${config} ${rate}" >>"${file}.samples"
                 # Their script goes on after a driver or client that failed.
                 awk '/^== / {found = 0} /^#\[Max / {found = 1} END {exit !found}' "${file}" ||
                     die "${config} gave no result: see ${file} and ${file}.drivers"
@@ -472,8 +476,17 @@ harness() { # harness [<name of the results>]
     on "${PING_HOST}" "sudo tar -C /opt/aeron-benchmarks -czf - results" >"${file%.txt}.tar.gz"
     echo
     "${ROOT}/ec2/summary.py" "${file}"
-    [[ "${1:-}" != starts ]] || "${ROOT}/ec2/summary.py" --each "${file}"
+    [[ -z "${sampled}" ]] || "${ROOT}/ec2/summary.py" --each "${file}"
+    [[ -z "${sampled}" ]] || "${ROOT}/ec2/samples.py" "${file}"
     echo "results: ${file}"
+}
+
+samples() { # samples <config and rate>: of the last run, from both hosts
+    echo "== $1"
+    echo "-- client"
+    on "${PING_HOST}" "sudo xdperon/ec2/host.sh harness-samples" || true
+    echo "-- echo"
+    on "${PONG_HOST}" "sudo xdperon/ec2/host.sh harness-samples" || true
 }
 
 starts() {
@@ -516,5 +529,5 @@ down() {
 
 case "${1:-}" in
     plan | up | run | aeron | limit | contents | harness | starts | down) "$1" ;;
-    *) sed -n '2,32s/^# \{0,1\}//p' "$0" && exit 2 ;;
+    *) sed -n '2,33s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac
