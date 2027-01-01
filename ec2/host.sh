@@ -376,6 +376,7 @@ harness-trust() {
 
 harness-prepare() {
     local config="${1%-irq}" core awake=0 defer=
+    config="${config%-touched}" # see `harness`
     [[ "$1" != *-awake && "$1" != *-defer ]] || awake=1
     [[ "$1" != *-defer ]] || defer=defer
     config="${config%-awake}"
@@ -445,6 +446,9 @@ harness-settle() {
     echo "interrupt: core $2, sleep states off: $(cat "/sys/devices/system/cpu/cpu$2/cpuidle/state"*/disable | tr -d '\n')," \
         "deferred $(<"/sys/class/net/${INTERFACE}/napi_defer_hard_irqs") times" \
         "for $(<"/sys/class/net/${INTERFACE}/gro_flush_timeout") ns"
+    grep -hE '^aeron\.(file\.page|term\.buffer\.sparse|pre\.touch)' \
+        "${HARNESS}/scripts/aeron/benchmark.properties" | tr '\n' ' '
+    echo
     local thread driver # not the shells and ssh that have its name in their commands
     driver="$(pgrep -xn aeronmd || pgrep -fn '^[^ ]*/java .*io.aeron.driver.MediaDriver')"
     for thread in "/proc/${driver}"/task/*; do
@@ -466,8 +470,15 @@ sample() {
         timeout 1 "${AERON}/build/binaries/AeronStat" -d /dev/shm/aeron -w false 2>/dev/null |
             grep -E ' - (Bytes (sent|received)|NAKs|Retransmits|Status Mess|Sender flow|[A-Z][a-z]+ (max|work) cycle|(pub|snd|sub|rcv)-|xdperon: (datagrams|times))' ||
             true
+        # Pages used for the first time, and those of them read from a disk: by the driver, then by the application.
+        echo "faults $(faults "$1") $(faults "$(pgrep -fn '^[^ ]*java .*io\.aeron\.benchmarks\.')")"
         sleep 1
     done
+}
+
+faults() { # faults <process, or nothing>
+    cat "/proc/${1:-none}/stat" 2>/dev/null |
+        awk '{sub(/.*\) /, ""); print $8, $10; found = 1} END {if (!found) print "- -"}'
 }
 
 harness-samples() {
@@ -498,6 +509,8 @@ harness() { # harness <config> <rate> <bytes> <warm-up seconds> <seconds> <pong'
         SSH_CLIENT_NODE="$7" SSH_SERVER_NODE="$6" RUNS=1 MESSAGE_RATE="$2" MESSAGE_LENGTH="$3" \
         WARMUP_ITERATIONS="$4" ITERATIONS="$5"
     unset AERON_DIR # theirs is /dev/shm/aeron
+    # Aeron's buffers get all their memory at the start, and not as they are first used.
+    [[ "$1" != *-touched ]] || export AERON_TERM_BUFFER_SPARSE_FILE=false AERON_PRE_TOUCH_MAPPED_MEMORY=true
     "${HARNESS}/scripts/aeron/remote-echo-benchmarks" --client-drivers "${driver}" --server-drivers "${driver}" \
         --context "$1" --download-dir "${HARNESS}/results"
 }

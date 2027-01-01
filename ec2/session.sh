@@ -29,7 +29,8 @@
 #                      to set up at `up` for `harness`. Needs AERON too. Tested with their commit 53577e1
 #   HARNESS_CONFIGS="harness-java harness-udp harness-xdp"  HARNESS_RATES="100K 1M"  HARNESS_BYTES=288
 #                      With -irq after it, a configuration has the card's interrupts on an isolated core; with -awake,
-#                      that core never sleeps; with -defer, NAPI deferral as well, which AF_XDP does not stand on ENA
+#                      that core never sleeps; with -defer, NAPI deferral as well, which AF_XDP does not stand on ENA;
+#                      with -touched, Aeron's buffers get all their memory at the start, not as they are first used
 #                      `harness` keeps to the run lengths of their script: REPEATS=3  WARMUP=30  SECONDS_EACH=60
 #                      `starts` has its own: REPEATS=30  WARMUP=10  SECONDS_EACH=10, at 1M, of harness-udp and harness-xdp
 #   BASE=<commit>      builds that version of the transport too, at `up`, for the configuration aeron-xdp-base
@@ -531,5 +532,5 @@ down() {
 
 case "${1:-}" in
     plan | up | run | aeron | limit | contents | harness | starts | down) "$1" ;;
-    *) sed -n '2,35s/^# \{0,1\}//p' "$0" && exit 2 ;;
+    *) sed -n '2,36s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac

@@ -16,7 +16,7 @@ was lost.
 | C driver, UDP | 30.4 / 59.1 / 112.1 | 58.6 / 128.3 / 162.2 |
 | Java driver, UDP with busy polling, one run | 24.7 / 49.0 / 70.4 | 43.1 / 86.9 / 184.8 |
 | C driver, UDP with busy polling, one run | 23.4 / 45.2 / 61.4 | 44.3 / 90.5 / 178.0 |
-| **C driver, AF_XDP with xdperon** | **21.2 / 30.3 / 33.7** | **31.4 / 44.7 / 51.6**, and one slow run in three; 1 start in 30 later, below |
+| **C driver, AF_XDP with xdperon** | **21.2 / 30.3 / 33.7** | **31.4 / 44.7 / 51.6**, and one slow run in three; 1 start in 72 later, below |
 | *Adaptive:* Java driver, UDP | 21 / 32 / 46 | 30 / 57 / 206 |
 | *Adaptive:* C driver, UDP | 22 / 43 / 60 | 35 / 84 / 413 |
 | *Adaptive:* Aeron Premium, DPDK | 24 / 29 / 31 | 30 / 39 / 43 |
@@ -39,6 +39,30 @@ The ranges of the three runs:
 | 1M, Java, UDP | 56.3–57.1 | 129.2–130.4 | 164.5–174.3 |
 | 1M, C, UDP | 58.4–96.4 | 126.2–165.9 | 157.2–203.1 |
 | 1M, AF_XDP | 31.0–**88.2** | 44.4–**122.2** | 51.0–**136.2** |
+
+### What to expect from one start to the next
+
+Latency at 1M a second differs between starts of Aeron, over UDP as well as over AF_XDP, and between pairs of hosts.
+That does not come from xdperon: UDP does not use it, and is affected more. All points to the platform that both run on.
+In the three sets of starts below, each on a pair of hosts of its own, p50 in µs:
+
+| | C driver, UDP | C driver, AF_XDP with xdperon |
+| --- | --- | --- |
+| Starts | 71 | 72 |
+| Usual p50, by pair | 60, 48 and 48 | **31, 25 and 25** |
+| Starts of more than 1.5 times their pair's best | 5 of 71 | **1 of 72** |
+| Starts that fell behind, with a p50 of 6 ms | 3 of 71 | **none** |
+| Messages lost | none | none |
+
+- **xdperon is the steadier of the two**, and its usual latency is about half of UDP's on every pair. In its one slow
+  start it was as slow as UDP is in a slow one, 88 µs. Another four starts were at 31 to 32 µs where 25 was usual.
+- **A start keeps its level**, good or bad, for as long as was measured: up to 60 s after 30 s of warm-up. So measure the
+  latency after starting, and start again if it is not the usual one.
+- **Compare only what ran on the same hosts, in turns**, with many short starts rather than one long run.
+- xdperon dropped nothing, neither for damage nor for want of room: on the echo host in all these starts, and on the
+  client, whose counters were read from the second set on. It verifies the checksums of all that arrives.
+
+The rest of this section is how this was found, and what has been ruled out as the cause.
 
 ### One slow run in three at 1M
 
@@ -147,11 +171,29 @@ and was not isolated. Each setting took turns with the present ones on the same 
   starts are too few to say that either prevents slow ones.
 - The test with `-irq` was stopped after 20 starts, so it can only show a large effect.
 
-What decides the level is not known. What is left is set anew at each start: where the buffers are in memory (4 KB pages),
-or how the card and its driver set themselves up. Another card would tell whether it is this one's.
+What decides the level is not known; the next test rules out page faults. As the usual level on one pair of hosts is the
+slower one on another, for nearly all of 30 starts, the hosts, their cards or the network between them are the likeliest.
+That was not tested further, for instance with other ports, as another path may be taken for them, or on bare metal.
 
 It did not come back between two containers on a Mac, without zero-copy, in 20 starts over UDP at 1M and 10 over AF_XDP
 at 500k.
+
+### Page faults, and memory taken at the start
+
+Adaptive's settings let Aeron's buffers get their memory as they are first used, in pages of 4 KB. On a fifth pair of
+hosts, `starts` took turns with a second variant, `-touched`, in which they get all of it at the start:
+`aeron.term.buffer.sparse.file=false` and `aeron.pre.touch.mapped.memory=true`. It was to have been 30 starts of each,
+and was ended early, by choice:
+
+| At 1M, p50 (lowest to highest) / median p99 | C driver, UDP | C driver, AF_XDP |
+| --- | --- | --- |
+| As Adaptive have it | 11 starts, 48.0 (45.9 to 60.1) / 128 | 12 starts, 25.1 (25.0 to 25.8) / 37.0 |
+| Memory taken at the start | 11 starts, 45.8 (45.4 to 49.0) / 115 | 12 starts, 25.5 (25.3 to 26.1) / 37.5 |
+
+- **Page faults do not explain a slow start.** They end in the warm-up: at full rate the drivers had at most three
+  in the last 10 s, and the start of 60.1 µs had no more than the others. At most one page in a start came from a disk.
+- **Over UDP, taking the memory at the start looks better**, by 2 µs at p50 and 13 µs at p99, and no start was slow. Eleven
+  starts are too few to say that it prevents slow ones. Over AF_XDP it changes nothing that matters.
 
 ### An earlier pair of hosts
 
