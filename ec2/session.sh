@@ -8,6 +8,7 @@
 #   ec2/session.sh limit    climbs from a rate in small steps until Aeron falls behind, for each of LIMITS
 #   ec2/session.sh contents compares every byte of Aeron's messages over AF_XDP, both ways; checks the counters
 #   ec2/session.sh harness  Adaptive's own echo benchmark over each transport, run by their scripts
+#   ec2/session.sh starts   the same benchmark started afresh many times and run briefly, to find starts that stay slow
 #   ec2/session.sh down     removes what `up` created, but for its placement group, which is free
 #
 #   TYPE=c6in.8xlarge  CORES=16  AZ=us-east-1a  MINUTES=45 (the instances terminate themselves after this)
@@ -25,7 +26,9 @@
 #   The configurations xdp-2q and aeron-xdp-2q give the interface two queues; all others have one.
 #   HARNESS=<archive>  Adaptive's benchmarks (github.com/aeron-io/benchmarks), as their `gradlew deployTar` builds them,
 #                      to set up at `up` for `harness`. Needs AERON too. Tested with their commit 53577e1
-#   HARNESS_CONFIGS="harness-java harness-udp harness-xdp"  HARNESS_RATES="100K 1M"  HARNESS_BYTES=288  WARMUP=10
+#   HARNESS_CONFIGS="harness-java harness-udp harness-xdp"  HARNESS_RATES="100K 1M"  HARNESS_BYTES=288
+#                      `harness` keeps to the run lengths of their script: REPEATS=3  WARMUP=30  SECONDS_EACH=60
+#                      `starts` has its own: REPEATS=30  WARMUP=10  SECONDS_EACH=10, at 1M, of harness-udp and harness-xdp
 #   BASE=<commit>      builds that version of the transport too, at `up`, for the configuration aeron-xdp-base
 set -euo pipefail
 
@@ -35,6 +38,15 @@ AZ="${AZ:-us-east-1a}"
 export AWS_REGION="${AZ%?}" AWS_DEFAULT_REGION="${AZ%?}" AWS_PAGER=
 MINUTES="${MINUTES:-45}"
 RATES="${RATES:-100000}"
+case "${1:-}" in
+    harness) # as Adaptive's script has them: leave these alone, for results that compare with theirs
+        REPEATS="${REPEATS:-3}" WARMUP="${WARMUP:-30}" SECONDS_EACH="${SECONDS_EACH:-60}"
+        ;;
+    starts)
+        REPEATS="${REPEATS:-30}" WARMUP="${WARMUP:-10}" SECONDS_EACH="${SECONDS_EACH:-10}"
+        HARNESS_RATES="${HARNESS_RATES:-1M}" HARNESS_CONFIGS="${HARNESS_CONFIGS:-harness-udp harness-xdp}"
+        ;;
+esac
 REPEATS="${REPEATS:-5}"
 SECONDS_EACH="${SECONDS_EACH:-10}"
 CONFIGS="${CONFIGS:-udp udp-tuned udp-poll xdp xdp-poll}"
@@ -46,7 +58,6 @@ CONTENTS="${CONTENTS:-20000000}"
 HARNESS_CONFIGS="${HARNESS_CONFIGS:-harness-java harness-udp harness-xdp}"
 HARNESS_RATES="${HARNESS_RATES:-100K 1M}"
 HARNESS_BYTES="${HARNESS_BYTES:-288}"
-WARMUP="${WARMUP:-10}"
 CONTENTS_CONFIGS="${CONTENTS_CONFIGS:-aeron-xdp}"
 
 NAME=xdperon
@@ -434,11 +445,11 @@ contents_of() { # contents_of <config>
     echo "results: ${file}"
 }
 
-harness() {
+harness() { # harness [<name of the results>]
     load_state
     [[ -n "${HARNESS_READY:-}" ]] || die "this session has not got the benchmarks: set HARNESS at up"
     local file repeat rate config configs
-    file="${WORK}/harness-$(date -u +%Y%m%dT%H%M%SZ).txt"
+    file="${WORK}/${1:-harness}-$(date -u +%Y%m%dT%H%M%SZ).txt"
     echo "# ${TYPE} ${AZ} ${VERSIONS:-}, ${HARNESS_BYTES} bytes" >"${file}"
     for repeat in $(seq "${REPEATS}"); do
         configs="${HARNESS_CONFIGS}" # and every second time backwards, as for `aeron`
@@ -461,7 +472,12 @@ harness() {
     on "${PING_HOST}" "sudo tar -C /opt/aeron-benchmarks -czf - results" >"${file%.txt}.tar.gz"
     echo
     "${ROOT}/ec2/summary.py" "${file}"
+    [[ "${1:-}" != starts ]] || "${ROOT}/ec2/summary.py" --each "${file}"
     echo "results: ${file}"
+}
+
+starts() {
+    harness starts
 }
 
 down() {
@@ -499,6 +515,6 @@ down() {
 }
 
 case "${1:-}" in
-    plan | up | run | aeron | limit | contents | harness | down) "$1" ;;
-    *) sed -n '2,29s/^# \{0,1\}//p' "$0" && exit 2 ;;
+    plan | up | run | aeron | limit | contents | harness | starts | down) "$1" ;;
+    *) sed -n '2,32s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac

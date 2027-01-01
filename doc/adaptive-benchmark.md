@@ -68,7 +68,10 @@ as fast as their fastest. So whatever it was, it was there when the measuring be
 - Earlier tests could not have shown it. Aeron over AF_XDP had no slow run in 30 at 800k a second, but with 100-byte
   messages, and its runs at 1M and more were mostly of 3 s.
 
-Three runs cannot tell how often it happens. That takes some ten runs at 1M, with latency and packets by the second.
+Three runs cannot tell how often it happens. `ec2/session.sh starts` is for that, and has not been run yet: it starts the
+same benchmark afresh 30 times over UDP and 30 over AF_XDP, taking turns, for 10 s each at 1M, and lists every run. It is
+a test of its own. Adaptive's benchmark stays as it is, and results of the two are not to be mixed, as the warm-up and
+the runs are shorter.
 
 ### An earlier pair of hosts
 
@@ -106,7 +109,7 @@ The configurations:
   of each, after the others.
 
 The percentiles are the first steps of the benchmark's histogram at or above them: 99.06 for p99 and 99.902 for p99.9.
-`ec2/session.sh harness` runs all this.
+`ec2/session.sh harness` runs all this but the extra, with the benchmark's own run lengths unless told otherwise.
 
 ## How it differs from Adaptive's
 
