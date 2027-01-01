@@ -7,9 +7,15 @@
 #   ec2/session.sh aeron    Aeron over each transport: round trips at each rate, then one stream as fast as it goes
 #   ec2/session.sh limit    climbs from a rate in small steps until Aeron falls behind, for each of LIMITS
 #   ec2/session.sh contents compares every byte of Aeron's messages over AF_XDP, both ways; checks the counters
+#   ec2/session.sh harness  Adaptive's own echo benchmark over each transport, run by their scripts
+#   ec2/session.sh starts   the same benchmark started afresh many times and run briefly, to find starts that stay slow.
+#                           Samples the counters of both hosts each second, to see where such a start falls behind
 #   ec2/session.sh down     removes what `up` created, but for its placement group, which is free
 #
 #   TYPE=c6in.8xlarge  CORES=16  AZ=us-east-1a  MINUTES=45 (the instances terminate themselves after this)
+#   RELEASE=24.04      of Ubuntu, or 22.04
+#   ISOLATE=5-8        cores that the kernel keeps for what is pinned there, after a restart during `up` (default: none).
+#                      These are the media driver's and the client's in `aeron` and `harness`
 #   RATES="100000"  REPEATS=5  SECONDS_EACH=10  CONFIGS="udp udp-tuned udp-poll xdp xdp-poll"
 #   ENA_DRIVER="ena_linux_3.0.0 443c002ee8f2e195457414026880806d6a91a788"   a release and commit of Amazon's driver to
 #                      build and load at `up`, for zero-copy (default: the kernel's own)
@@ -19,6 +25,14 @@
 #   LIMITS="aeron-xdp:4000000:100000 aeron-udp:800000:40000"   configuration, first rate, step   CLIMBS=3
 #   CONTENTS_CONFIGS="aeron-xdp"
 #   The configurations xdp-2q and aeron-xdp-2q give the interface two queues; all others have one.
+#   HARNESS=<archive>  Adaptive's benchmarks (github.com/aeron-io/benchmarks), as their `gradlew deployTar` builds them,
+#                      to set up at `up` for `harness`. Needs AERON too. Tested with their commit 53577e1
+#   HARNESS_CONFIGS="harness-java harness-udp harness-xdp"  HARNESS_RATES="100K 1M"  HARNESS_BYTES=288
+#                      With -irq after it, a configuration has the card's interrupts on an isolated core; with -awake,
+#                      that core never sleeps; with -defer, NAPI deferral as well, which AF_XDP does not stand on ENA;
+#                      with -touched, Aeron's buffers get all their memory at the start, not as they are first used
+#                      `harness` keeps to the run lengths of their script: REPEATS=3  WARMUP=30  SECONDS_EACH=60
+#                      `starts` has its own: REPEATS=30  WARMUP=10  SECONDS_EACH=10, at 1M, of harness-udp and harness-xdp
 #   BASE=<commit>      builds that version of the transport too, at `up`, for the configuration aeron-xdp-base
 set -euo pipefail
 
@@ -28,6 +42,15 @@ AZ="${AZ:-us-east-1a}"
 export AWS_REGION="${AZ%?}" AWS_DEFAULT_REGION="${AZ%?}" AWS_PAGER=
 MINUTES="${MINUTES:-45}"
 RATES="${RATES:-100000}"
+case "${1:-}" in
+    harness) # as Adaptive's script has them: leave these alone, for results that compare with theirs
+        REPEATS="${REPEATS:-3}" WARMUP="${WARMUP:-30}" SECONDS_EACH="${SECONDS_EACH:-60}"
+        ;;
+    starts)
+        REPEATS="${REPEATS:-30}" WARMUP="${WARMUP:-10}" SECONDS_EACH="${SECONDS_EACH:-10}"
+        HARNESS_RATES="${HARNESS_RATES:-1M}" HARNESS_CONFIGS="${HARNESS_CONFIGS:-harness-udp harness-xdp}"
+        ;;
+esac
 REPEATS="${REPEATS:-5}"
 SECONDS_EACH="${SECONDS_EACH:-10}"
 CONFIGS="${CONFIGS:-udp udp-tuned udp-poll xdp xdp-poll}"
@@ -36,13 +59,19 @@ STREAM="${STREAM:-20000000}"
 LIMITS="${LIMITS:-aeron-xdp:4000000:100000 aeron-udp:800000:40000}"
 CLIMBS="${CLIMBS:-3}"
 CONTENTS="${CONTENTS:-20000000}"
+HARNESS_CONFIGS="${HARNESS_CONFIGS:-harness-java harness-udp harness-xdp}"
+HARNESS_RATES="${HARNESS_RATES:-100K 1M}"
+HARNESS_BYTES="${HARNESS_BYTES:-288}"
 CONTENTS_CONFIGS="${CONTENTS_CONFIGS:-aeron-xdp}"
 
 NAME=xdperon
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${ROOT}/build/ec2"
 STATE="${WORK}/state"
-AMI_PARAMETER=/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+RELEASE="${RELEASE:-24.04}"
+DISK=gp3
+[[ "${RELEASE}" != 22.04 ]] || DISK=gp2 # only in the image's name
+AMI_PARAMETER="/aws/service/canonical/ubuntu/server/${RELEASE}/stable/current/amd64/hvm/ebs-${DISK}/ami-id"
 
 die() {
     echo "session.sh: $*" >&2
@@ -90,6 +119,38 @@ run_instances() { # run_instances <extra arguments>
         --tag-specifications "$(tags instance)" "$(tags volume)" "$@"
 }
 
+# What an instance does at its first start. Its end is planned again after each start, as a restart forgets that.
+user_data() {
+    local end
+    end=$(($(date +%s) + MINUTES * 60))
+    cat <<EOF
+#!/bin/bash
+cat >/usr/local/sbin/xdperon-end <<'END'
+#!/bin/bash
+left=\$(((${end} - \$(date +%s)) / 60))
+shutdown -h "+\$((left > 0 ? left : 0))"
+END
+chmod +x /usr/local/sbin/xdperon-end
+cat >/etc/systemd/system/xdperon-end.service <<'END'
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/xdperon-end
+[Install]
+WantedBy=multi-user.target
+END
+systemctl enable xdperon-end.service
+/usr/local/sbin/xdperon-end
+EOF
+    [[ -n "${ISOLATE:-}" ]] || return 0
+    cat <<EOF
+cat >/etc/default/grub.d/99-xdperon.cfg <<'END'
+GRUB_CMDLINE_LINUX_DEFAULT="\$GRUB_CMDLINE_LINUX_DEFAULT isolcpus=managed_irq,domain,${ISOLATE} rcu_nocbs=${ISOLATE}"
+END
+update-grub
+reboot
+EOF
+}
+
 plan() {
     aws sts get-caller-identity --query Account --output text >/dev/null || die "sign in first: aws login"
     echo "running or stopped instances in the account, of any project:"
@@ -109,6 +170,7 @@ up() {
     [[ ! -s "${STATE}" ]] || die "a session exists already: run down first (${STATE})"
     [[ -z "${BASE:-}" ]] || git -C "${ROOT}" rev-parse --quiet --verify "${BASE}^{commit}" >/dev/null ||
         die "no commit ${BASE}"
+    [[ -z "${HARNESS:-}" || -n "${AERON:-}" && -s "${HARNESS}" ]] || die "HARNESS needs AERON, and to be a file"
     mkdir -p "${WORK}"
     rm -f "${WORK}/key" "${WORK}/known_hosts"
     local ami my_ip
@@ -140,7 +202,7 @@ up() {
         aws ec2 create-placement-group --group-name "${NAME}" --strategy cluster \
             --tag-specifications "$(tags placement-group)" >/dev/null
 
-    printf '#!/bin/bash\nshutdown -h +%s\n' "${MINUTES}" >"${WORK}/user-data"
+    user_data >"${WORK}/user-data"
     local ids
     ids="$(run_instances --image-id "${ami}" --key-name "${NAME}" --subnet-id "${SUBNET}" \
         --security-group-ids "${GROUP}" --associate-public-ip-address \
@@ -163,6 +225,12 @@ up() {
     wait "${first}" || failed="${WORK}/setup-ping.log"
     wait "${second}" || failed="${failed} ${WORK}/setup-pong.log"
     [[ -z "${failed}" ]] || die "set-up failed: ${failed}"
+    if [[ -n "${HARNESS:-}" ]]; then
+        local key
+        key="$(on "${PING_HOST}" "sudo xdperon/ec2/host.sh harness-key")"
+        both "harness-trust ${key}"
+        remember HARNESS_READY 1
+    fi
     echo "ready: ${PING_HOST} and ${PONG_HOST}"
 }
 
@@ -172,11 +240,14 @@ address() { # address <instance> <PublicIpAddress|PrivateIpAddress>
 
 set_up() { # set_up <public address>
     local attempt
-    for attempt in $(seq 40); do
-        on "$1" true 2>/dev/null && break
-        [[ "${attempt}" -lt 40 ]] || die "$1 does not answer ssh"
+    for attempt in $(seq 80); do
+        on "$1" "grep -q '${ISOLATE:+isolcpus=managed_irq,domain,${ISOLATE} }' /proc/cmdline" 2>/dev/null && break
+        [[ "${attempt}" -lt 80 ]] || die "$1 does not answer ssh${ISOLATE:+, or has not isolated its cores}"
+        on "$1" -O exit 2>/dev/null || true # a restart breaks the shared connection
         sleep 3
     done
+    on "$1" "timeout 60 bash -c 'until test -e /run/systemd/shutdown/scheduled; do sleep 1; done'" ||
+        die "$1 would not end by itself"
     COPYFILE_DISABLE=1 tar -C "${ROOT}" --exclude ./build --exclude ./.git -czf - . |
         on "$1" 'mkdir -p xdperon && tar -C xdperon -xzf -'
     if [[ -n "${ENA_DRIVER:-}" ]]; then
@@ -199,6 +270,9 @@ set_up() { # set_up <public address>
         on "$1" 'mkdir -p xdperon/base && tar -C xdperon/base -xf -'
     on "$1" "sudo xdperon/ec2/host.sh aeron-setup ${AERON}"
     on "$1" "sudo xdperon/ec2/host.sh transport"
+    [[ -n "${HARNESS:-}" ]] || return 0
+    on "$1" 'cat >benchmarks.tar' <"${HARNESS}"
+    on "$1" "sudo xdperon/ec2/host.sh harness-setup /home/ubuntu/benchmarks.tar"
 }
 
 # run_one <config> <rate> <file> [more options]: one measurement, appended to the file.
@@ -375,6 +449,53 @@ contents_of() { # contents_of <config>
     echo "results: ${file}"
 }
 
+harness() { # harness [<name of the results>]
+    load_state
+    [[ -n "${HARNESS_READY:-}" ]] || die "this session has not got the benchmarks: set HARNESS at up"
+    local file repeat rate config configs sampled=
+    [[ "${1:-}" != starts ]] || sampled=sampled # and not in `harness`, which is to be as Adaptive have it
+    file="${WORK}/${1:-harness}-$(date -u +%Y%m%dT%H%M%SZ).txt"
+    echo "# ${TYPE} ${AZ} ${VERSIONS:-}, ${HARNESS_BYTES} bytes" >"${file}"
+    for repeat in $(seq "${REPEATS}"); do
+        configs="${HARNESS_CONFIGS}" # and every second time backwards, as for `aeron`
+        ((repeat % 2)) || configs="$(tr ' ' '\n' <<<"${configs}" | sed '1!G;h;$!d')"
+        for rate in ${HARNESS_RATES}; do
+            for config in ${configs}; do
+                both "harness-prepare ${config} ${sampled}" >>"${file}.drivers" 2>&1 ||
+                    die "${config} failed: ${file}.drivers"
+                echo "== ${config} ${rate}" | tee -a "${file}.drivers" >>"${file}"
+                on "${PING_HOST}" "sudo xdperon/ec2/host.sh harness ${config} ${rate} ${HARNESS_BYTES} ${WARMUP} \
+                    ${SECONDS_EACH} ${PONG_IP} ${PING_IP}" >>"${file}" 2>&1 || die "${config} failed: see ${file}"
+                both harness-log >>"${file}.drivers" 2>&1 || true
+                [[ -z "${sampled}" ]] || samples "${config} ${rate}" >>"${file}.samples"
+                # Their script goes on after a driver or client that failed.
+                awk '/^== / {found = 0} /^#\[Max / {found = 1} END {exit !found}' "${file}" ||
+                    die "${config} gave no result: see ${file} and ${file}.drivers"
+                echo "${repeat}/${REPEATS} ${rate} ${config}"
+            done
+        done
+    done
+    # Their histograms, of which the text above is a print.
+    on "${PING_HOST}" "sudo tar -C /opt/aeron-benchmarks -czf - results" >"${file%.txt}.tar.gz"
+    echo
+    "${ROOT}/ec2/summary.py" "${file}"
+    [[ -z "${sampled}" ]] || "${ROOT}/ec2/summary.py" --each "${file}"
+    [[ -z "${sampled}" ]] || "${ROOT}/ec2/samples.py" "${file}"
+    echo "results: ${file}"
+}
+
+samples() { # samples <config and rate>: of the last run, from both hosts
+    echo "== $1"
+    echo "-- client"
+    on "${PING_HOST}" "sudo xdperon/ec2/host.sh harness-samples" || true
+    echo "-- echo"
+    on "${PONG_HOST}" "sudo xdperon/ec2/host.sh harness-samples" || true
+}
+
+starts() {
+    harness starts
+}
+
 down() {
     load_state
     local ids="${PING_ID:-} ${PONG_ID:-}"
@@ -410,6 +531,6 @@ down() {
 }
 
 case "${1:-}" in
-    plan | up | run | aeron | limit | contents | down) "$1" ;;
-    *) sed -n '2,24s/^# \{0,1\}//p' "$0" && exit 2 ;;
+    plan | up | run | aeron | limit | contents | harness | starts | down) "$1" ;;
+    *) sed -n '2,36s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac

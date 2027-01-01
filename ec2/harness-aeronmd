@@ -1,0 +1,18 @@
+#!/bin/bash
+# Adaptive's benchmark scripts start this as Aeron's C driver. It is that driver, with the configuration of
+# `host.sh harness-prepare`; see there. The arguments are their properties files, of which later ones win.
+set -euo pipefail
+
+root="$(dirname "$(dirname "$(readlink -f "$0")")")"
+if [[ "$(cat /run/xdperon-harness)" == harness-xdp ]]; then
+    XDPERON_INTERFACE="$(</run/xdperon-interface)"
+    XDPERON_COPY=off # or it would go on without zero-copy
+    [[ ! -s /run/xdperon-copy ]] || XDPERON_COPY="$(</run/xdperon-copy)" # for tests where there is none
+    export XDPERON_INTERFACE XDPERON_COPY XDPERON_REPORT=1 \
+        AERON_DRIVER_DYNAMIC_LIBRARIES="${root}/build/libxdperon_aeron.so" \
+        AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_MEDIA=xdperon_transport
+    # The one difference from theirs: the transport wants the sender and receiver on one thread.
+    printf 'aeron.threading.mode=SHARED_NETWORK\naeron.sharednetwork.idle.strategy=noop\n' >/run/xdperon-harness.properties
+    set -- "$@" /run/xdperon-harness.properties
+fi
+exec /usr/local/src/aeron/build/binaries/aeronmd "$@"

@@ -15,6 +15,12 @@
 #   host.sh aeron-publish <pong's address> <messages> <bytes>
 #   host.sh aeron-content send|check <arguments of test/content.c>
 #   host.sh aeron-counters-check                   prints xdperon's counters; fails if they tell of trouble
+#   host.sh harness-setup <archive>                Adaptive's benchmarks, as built by their deployTar
+#   host.sh harness-key | harness-trust <key>      lets their script on one host reach both by ssh, as root
+#   host.sh harness-prepare <config> [sampled]     for the media driver that their script starts next
+#   host.sh harness-samples                        that driver's counters, each second of the run, when sampled
+#   host.sh harness-log                            what that driver's settings were, and what it printed
+#   host.sh harness <config> <rate> <bytes> <warm-up seconds> <seconds> <pong's address> <this address>
 #   host.sh aeron-stop                             ends all of Aeron and prints the driver's output
 set -euo pipefail
 
@@ -25,6 +31,12 @@ LOG=/run/xdperon-pong.log
 AERON=/usr/local/src/aeron
 AERON_LOG=/run/xdperon-aeron.log
 AERON_CLIENT_CORE=8 # 5 to 7 are the driver's
+INTERRUPT_CORE=4    # for the configurations of Adaptive's benchmark with -irq. Those with -awake leave it where it is,
+                    # but keep that core from sleeping, and those with -defer also keep the kernel polling the queue
+HARNESS=/opt/aeron-benchmarks
+RELEASE="$(sed -n 's/^VERSION_ID="\(.*\)"/\1/p' /etc/os-release)"
+OUR_CFLAGS="-O2 -g"
+[[ "${RELEASE}" != 22.04 ]] || OUR_CFLAGS="${OUR_CFLAGS} -Wno-maybe-uninitialized" # its gcc is wrong about one
 export AERON_DIR=/dev/shm/xdperon
 [[ ! -f /run/xdperon-interface ]] || INTERFACE="$(cat /run/xdperon-interface)"
 
@@ -35,12 +47,17 @@ driver() {
     cloud-init status --wait >/dev/null || true
     apt-get update -q
     apt-get install -y -q --no-install-recommends gcc git libc6-dev make "linux-headers-$(uname -r)"
+    local compiler=gcc
+    if [[ "${RELEASE}" == 22.04 ]]; then # its later kernels are built with a later gcc than its own
+        compiler=gcc-12
+        apt-get install -y -q --no-install-recommends gcc-12
+    fi
     git clone -q --depth 1 --branch "${tag}" https://github.com/amzn/amzn-drivers.git "${source}"
     [[ "$(git -C "${source}" rev-parse HEAD)" == "${commit}" ]] || {
         echo "${tag} is not at ${commit}" >&2
         exit 1
     }
-    make -C "${source}/kernel/linux/ena" -j "$(nproc)"
+    make -C "${source}/kernel/linux/ena" -j "$(nproc)" "CC=${compiler}"
     systemd-run --collect --unit=ena-swap bash -c "
         sleep 1
         rmmod ena
@@ -53,15 +70,20 @@ setup() {
     export DEBIAN_FRONTEND=noninteractive
     cloud-init status --wait >/dev/null || true
     apt-get update -q
-    apt-get install -y -q --no-install-recommends clang ethtool gcc iproute2 libbpf-dev libc6-dev libxdp-dev \
-        linux-libc-dev make
-    make clean all unit CFLAGS="-O2 -g" || make clean all # the unit tests want libasan, which gcc may not bring
+    apt-get install -y -q --no-install-recommends clang ethtool gcc iproute2 libc6-dev linux-libc-dev make
+    if [[ "${RELEASE}" == 22.04 ]]; then
+        xdp_libraries
+    else
+        apt-get install -y -q --no-install-recommends libbpf-dev libxdp-dev
+    fi
+    # The unit tests want libasan, which gcc may not bring.
+    make clean all unit "CFLAGS=${OUR_CFLAGS}" || make clean all "CFLAGS=${OUR_CFLAGS}"
 
     INTERFACE="$(ip -o route show default | awk '{print $5; exit}')"
     echo "${INTERFACE}" >/run/xdperon-interface
 
     systemctl disable --now irqbalance 2>/dev/null || true
-    sysctl -q -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+    sysctl -q -w net.core.rmem_max=16777216 net.core.wmem_max=16777216 vm.swappiness=0
     ethtool -c "${INTERFACE}" >/run/xdperon-coalescing # as it came
     ip link set "${INTERFACE}" mtu 1500
     ethtool -L "${INTERFACE}" combined 1
@@ -76,11 +98,11 @@ configure() {
     adaptive="$(awk '/^Adaptive RX:/ {print $3}' /run/xdperon-coalescing)"
     case "$1" in
         udp) ;;
-        udp-tuned | udp-poll | xdp | xdp-2q | xdp-poll | xdp-copy | aeron-udp | aeron-dedicated | aeron-xdp | \
-            aeron-xdp-2q | aeron-xdp-base)
+        udp-tuned | udp-poll | xdp | xdp-2q | xdp-poll | xdp-copy | aeron-udp | aeron-dedicated | \
+            aeron-java | aeron-xdp | aeron-xdp-2q | aeron-xdp-base)
             usecs_rx=0 usecs_tx=0 adaptive=off
             ;;
-        udp-read | aeron-read | aeron-dedicated-read)
+        udp-read | aeron-read | aeron-dedicated-read | aeron-java-read | aeron-udp-read)
             usecs_rx=0 usecs_tx=0 adaptive=off busy_read=50
             ;;
         *)
@@ -162,8 +184,26 @@ stop() {
     cat "${LOG}"
 }
 
+# Ubuntu 22.04 has no libxdp, and too old a libbpf for it: those of 24.04, from their sources.
+xdp_libraries() {
+    local sources=/usr/local/src
+    local to=(PREFIX=/usr "LIBDIR=/usr/lib/$(gcc -print-multiarch)")
+    apt-get install -y -q --no-install-recommends ca-certificates git libelf-dev llvm m4 pkg-config zlib1g-dev
+    git clone -q --depth 1 --branch v1.3.0 https://github.com/libbpf/libbpf.git "${sources}/libbpf"
+    git clone -q --depth 1 --branch v1.4.2 https://github.com/xdp-project/xdp-tools.git "${sources}/xdp-tools"
+    [[ "$(git -C "${sources}/libbpf" rev-parse HEAD)" == 20c0a9e3d7e7d4aeb283eae982543c9cacc29477 &&
+        "$(git -C "${sources}/xdp-tools" rev-parse HEAD)" == 009f4568dfe240c777394f79b67f512d15a5c49c ]] || {
+        echo "libbpf or xdp-tools is not at the expected commit" >&2
+        exit 1
+    }
+    make -s -C "${sources}/libbpf/src" -j "$(nproc)" install install_uapi_headers "${to[@]}"
+    (cd "${sources}/xdp-tools" && ./configure && make -s libxdp && make -s libxdp_install "${to[@]}")
+    ldconfig
+}
+
 describe() {
     uname -r
+    cat /proc/cmdline
     lscpu | grep 'Model name'
     ethtool -i "${INTERFACE}" | grep -E '^(driver|version|firmware)'
     cat /run/xdperon-coalescing
@@ -190,8 +230,8 @@ aeron-setup() {
 }
 
 transport() {
-    make aeron build/aeron-ping build/content AERON="${AERON}"
-    [[ ! -d base ]] || make -C base aeron AERON="${AERON}"
+    make aeron build/aeron-ping build/content AERON="${AERON}" "CFLAGS=${OUR_CFLAGS}"
+    [[ ! -d base ]] || make -C base aeron AERON="${AERON}" "CFLAGS=${OUR_CFLAGS}"
 }
 
 # Every configuration has a window for full rate and threads that never sleep, each on a core of its own.
@@ -313,11 +353,174 @@ aeron-stop() {
     cat "${AERON_LOG}"
 }
 
+# Adaptive's benchmarks (github.com/aeron-io/benchmarks), run by their own scripts. Only the driver that these start is
+# ec2/harness-aeronmd in place of Aeron's, which adds the transport to it when the configuration has one.
+harness-setup() {
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get install -y -q --no-install-recommends hwloc jq numactl openjdk-17-jdk-headless openssh-client procps
+    mkdir -p "${HARNESS}"
+    tar -C "${HARNESS}" -xf "$1"
+    ln -sf "${PWD}/ec2/harness-aeronmd" "${HARNESS}/scripts/aeron/aeronmd"
+}
+
+harness-key() {
+    install -d -m 700 /root/.ssh
+    [[ -s /root/.ssh/harness ]] || ssh-keygen -q -t ed25519 -N '' -C harness -f /root/.ssh/harness
+    cat /root/.ssh/harness.pub
+}
+
+harness-trust() {
+    install -d -m 700 /root/.ssh
+    echo "$*" >>/root/.ssh/authorized_keys
+}
+
+harness-prepare() {
+    local config="${1%-irq}" core awake=0 defer=
+    config="${config%-touched}" # see `harness`
+    [[ "$1" != *-awake && "$1" != *-defer ]] || awake=1
+    [[ "$1" != *-defer ]] || defer=defer
+    config="${config%-awake}"
+    config="${config%-defer}"
+    [[ -s /run/xdperon-interrupt ]] || cat "/proc/irq/$(interrupt)/effective_affinity_list" >/run/xdperon-interrupt
+    core="$(</run/xdperon-interrupt)" # where the driver put it
+    if [[ "$1" == *-irq ]]; then
+        isolate "${INTERRUPT_CORE}"
+        core="${INTERRUPT_CORE}"
+    fi
+    sleep_states "${core}" "${awake}"
+    configure "${config/#harness/aeron}"
+    [[ -z "${defer}" ]] || defer_interrupts
+    echo "${core}" >"/proc/irq/$(interrupt)/smp_affinity_list"
+    echo "${config}" >/run/xdperon-harness
+    rm -rf /dev/shm/aeron
+    rm -f /run/xdperon-samples
+    setsid "${PWD}/ec2/host.sh" harness-settle "${config/#harness/aeron}" "${core}" "${2:-}" "${defer}" \
+        >/run/xdperon-harness.log 2>&1 </dev/null &
+}
+
+# The number of the first queue's interrupt.
+interrupt() {
+    awk -v name="${INTERFACE}-Tx-Rx-0" '$NF == name {sub(":", "", $1); print $1}' /proc/interrupts
+}
+
+# sleep_states <core> <1 to forbid them, 0 to allow them>: all but POLL, which is not a sleep.
+sleep_states() {
+    local state
+    for state in "/sys/devices/system/cpu/cpu$1/cpuidle/state"[1-9]*; do
+        [[ ! -e "${state}/disable" ]] || echo "$2" >"${state}/disable"
+    done
+}
+
+# isolate <core>: keeps every other program off it from now on, as the kernel's isolcpus does, but without a restart.
+isolate() {
+    local group=/sys/fs/cgroup/xdperon-isolated
+    mkdir -p "${group}"
+    [[ "$(<"${group}/cpuset.cpus.partition")" != isolated ]] || return 0
+    echo "$1" >"${group}/cpuset.cpus"
+    echo isolated >"${group}/cpuset.cpus.partition"
+    [[ "$(<"${group}/cpuset.cpus.partition")" == isolated ]] || {
+        echo "core $1 is not isolated: $(<"${group}/cpuset.cpus.partition")" >&2
+        return 1
+    }
+}
+
+# Lets the kernel look at the queue again after 5 us instead of turning the interrupt back on, until it has found nothing
+# 100 times in a row.
+defer_interrupts() {
+    echo 100 >"/sys/class/net/${INTERFACE}/napi_defer_hard_irqs"
+    echo 5000 >"/sys/class/net/${INTERFACE}/gro_flush_timeout"
+}
+
+# harness-settle <config> <interrupt's core> [sampled] [defer]
+# ENA resets its settings when an XDP program is attached, which is when the driver starts: set again in the warm-up.
+harness-settle() {
+    for _ in $(seq 600); do
+        [[ ! -s /dev/shm/aeron/cnc.dat ]] || break
+        sleep 0.1
+    done
+    sleep 2
+    configure "$1"
+    [[ -z "${4:-}" ]] || defer_interrupts
+    echo "$2" >"/proc/irq/$(interrupt)/smp_affinity_list"
+    settings
+    echo "interrupt: core $2, sleep states off: $(cat "/sys/devices/system/cpu/cpu$2/cpuidle/state"*/disable | tr -d '\n')," \
+        "deferred $(<"/sys/class/net/${INTERFACE}/napi_defer_hard_irqs") times" \
+        "for $(<"/sys/class/net/${INTERFACE}/gro_flush_timeout") ns"
+    grep -hE '^aeron\.(file\.page|term\.buffer\.sparse|pre\.touch)' \
+        "${HARNESS}/scripts/aeron/benchmark.properties" | tr '\n' ' '
+    echo
+    local thread driver # not the shells and ssh that have its name in their commands
+    driver="$(pgrep -xn aeronmd || pgrep -fn '^[^ ]*/java .*io.aeron.driver.MediaDriver')"
+    for thread in "/proc/${driver}"/task/*; do
+        echo "thread $(<"${thread}/comm"): $(taskset -cp "${thread##*/}" | sed 's/.*: /cores /')"
+    done
+    [[ "${3:-}" != sampled ]] || sample "${driver}" "$2" >/run/xdperon-samples 2>&1
+}
+
+# sample <driver> <interrupt's core>: once a second until it ends, what the interface and Aeron have counted, how far
+# each stage has got, and how that core has spent its time. Runs on the cores that are left over, as all but the pinned threads do.
+sample() {
+    while kill -0 "$1" 2>/dev/null; do
+        echo "sample ${EPOCHREALTIME}"
+        echo "interface $(<"/sys/class/net/${INTERFACE}/statistics/tx_packets")" \
+            "$(<"/sys/class/net/${INTERFACE}/statistics/rx_packets")"
+        echo "interrupt $(<"/proc/irq/$(interrupt)/effective_affinity_list") $(grep "^cpu$2 " /proc/stat)"
+        # How often it has entered each sleep state: POLL, C1, C1E, C6. Waking from the last takes long.
+        echo "sleeps $(cat "/sys/devices/system/cpu/cpu$2/cpuidle/state"*/usage 2>/dev/null | tr '\n' ' ')"
+        timeout 1 "${AERON}/build/binaries/AeronStat" -d /dev/shm/aeron -w false 2>/dev/null |
+            grep -E ' - (Bytes (sent|received)|NAKs|Retransmits|Status Mess|Sender flow|[A-Z][a-z]+ (max|work) cycle|(pub|snd|sub|rcv)-|xdperon: (datagrams|times))' ||
+            true
+        # Pages used for the first time, and those of them read from a disk: by the driver, then by the application.
+        echo "faults $(faults "$1") $(faults "$(pgrep -fn '^[^ ]*java .*io\.aeron\.benchmarks\.')")"
+        sleep 1
+    done
+}
+
+faults() { # faults <process, or nothing>
+    cat "/proc/${1:-none}/stat" 2>/dev/null |
+        awk '{sub(/.*\) /, ""); print $8, $10; found = 1} END {if (!found) print "- -"}'
+}
+
+harness-samples() {
+    cat /run/xdperon-samples
+}
+
+# What the last run left on this host: the settings and threads as they were, and what the server's side printed.
+harness-log() {
+    cat /run/xdperon-harness.log
+    grep -shE '^(xdp|aeron):|ERROR|WARN' /tmp/benchmarks-server.log || true
+}
+
+harness() { # harness <config> <rate> <bytes> <warm-up seconds> <seconds> <pong's address> <this address>
+    local driver=c java cores side
+    [[ "$1" != harness-java* ]] || driver=java
+    java="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
+    # The conductor's, sender's, receiver's and client's cores, and those for the rest.
+    read -r -a cores <<<"${HARNESS_CORES:-7 5 6 8 9-$(($(getconf _NPROCESSORS_ONLN) - 1))}"
+    for side in CLIENT SERVER; do
+        export "SSH_${side}_USER=root" "SSH_${side}_KEY_FILE=/root/.ssh/harness" "${side}_JAVA_HOME=${java}" \
+            "${side}_BENCHMARKS_PATH=${HARNESS}" "${side}_CPU_NODE=0" "${side}_DRIVER_CONDUCTOR_CPU_CORE=${cores[0]}" \
+            "${side}_DRIVER_SENDER_CPU_CORE=${cores[1]}" "${side}_DRIVER_RECEIVER_CPU_CORE=${cores[2]}" \
+            "${side}_NON_ISOLATED_CPU_CORES=${cores[4]}" "${side}_AERON_DPDK_GATEWAY_IPV4_ADDRESS=" \
+            "${side}_AERON_DPDK_LOCAL_IPV4_ADDRESS=" "${side}_SOURCE_CHANNEL=aeron:udp?endpoint=$7:13100|interface=$7/24" \
+            "${side}_DESTINATION_CHANNEL=aeron:udp?endpoint=$6:13000|interface=$6/24"
+    done
+    export CLIENT_LOAD_TEST_RIG_MAIN_CPU_CORE="${cores[3]}" SERVER_ECHO_CPU_CORE="${cores[3]}" \
+        SSH_CLIENT_NODE="$7" SSH_SERVER_NODE="$6" RUNS=1 MESSAGE_RATE="$2" MESSAGE_LENGTH="$3" \
+        WARMUP_ITERATIONS="$4" ITERATIONS="$5"
+    unset AERON_DIR # theirs is /dev/shm/aeron
+    # Aeron's buffers get all their memory at the start, and not as they are first used.
+    [[ "$1" != *-touched ]] || export AERON_TERM_BUFFER_SPARSE_FILE=false AERON_PRE_TOUCH_MAPPED_MEMORY=true
+    "${HARNESS}/scripts/aeron/remote-echo-benchmarks" --client-drivers "${driver}" --server-drivers "${driver}" \
+        --context "$1" --download-dir "${HARNESS}/results"
+}
+
 command="$1"
 shift
 case "${command}" in
     aeron-setup | aeron-driver | aeron-pong | aeron-ping | aeron-subscribe | aeron-publish | aeron-content | \
-        aeron-counters-check | aeron-stop)
+        aeron-counters-check | aeron-stop | harness-setup | harness-key | harness-trust | harness-prepare | \
+        harness-settle | harness-log | harness-samples | harness)
         "${command}" "$@"
         ;;
     driver | setup | transport | ping | pong | stop | describe) "${command}" "$@" ;;
