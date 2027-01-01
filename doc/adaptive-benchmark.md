@@ -45,6 +45,20 @@ The ranges of the three runs:
 The last AF_XDP run at 1M had 88.2 / 122.2 / 136.2 µs, where the other two had 31.0 to 31.4 at p50. One of the three
 over UDP with the C driver was slow as well, with 96.4 at p50. The cause is not known.
 
+**It was slow from beginning to end**, and not for a moment in between. From the same histograms, in µs:
+
+| 1M, one run each | Fastest message | p10 | p50 | p90 | p99 |
+| --- | --- | --- | --- | --- | --- |
+| AF_XDP, first | 20.5 | 27.5 | 31.0 | 36.2 | 44.4 |
+| AF_XDP, second | 20.4 | 27.5 | 31.4 | 37.2 | 44.7 |
+| AF_XDP, last | 33.5 | 72.1 | 88.2 | 107.3 | 122.2 |
+| UDP, C driver, first | 34.2 | 50.9 | 58.4 | 77.0 | 128.3 |
+| UDP, C driver, slow | 36.6 | 77.4 | 96.4 | 124.5 | 165.9 |
+| UDP, C driver, last | 36.8 | 51.2 | 58.6 | 76.8 | 126.2 |
+
+More than 90 % of the slow run's messages over AF_XDP took longer than 99 % of those in the good ones, and not one was
+as fast as their fastest. So whatever it was, it was there when the measuring began, after the warm-up.
+
 - Its threads were on the right cores, and xdperon dropped nothing. The side whose counters are kept sent 17.0 million
   datagrams instead of 21.0 million, and received 28.2 million instead of 25.4 million. So the messages were bundled
   otherwise, perhaps because a thread had fallen behind and kept sending in larger batches. That is a guess.
