@@ -95,6 +95,11 @@ done
 ip -n xdperon-a addr add 10.99.0.1/24 dev veth-a
 ip -n xdperon-b addr add 10.99.0.2/24 dev veth-b
 
+if ip netns exec xdperon-b timeout 5 "${PING}" pong --interface veth-b --transport xdp --generic-xdp --copy off \
+    >"${OUT}/both" 2>&1 || ! grep -q "generic XDP always copies" "${OUT}/both"; then
+    fail "generic XDP with zero-copy was not refused"
+fi
+
 # The example of a program on the library alone.
 rm -f "${OUT}"/*
 ip netns exec xdperon-b "${DATAGRAMS}" veth-b 40200 >"${OUT}/echo" 2>&1 &

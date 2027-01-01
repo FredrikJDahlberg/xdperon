@@ -536,7 +536,10 @@ static int bind_queue(struct xsk_transport* self, struct queue* queue, const str
     }
     xsk_ring_prod__submit(&queue->fill, RX_FRAMES);
 
-    const uint16_t copy = options->copy == COPY_ZERO ? XDP_ZEROCOPY : options->copy == COPY_FORCE ? XDP_COPY : 0;
+    // Left to choose, the kernel takes zero-copy from a driver that has it even for generic XDP, and nothing arrives.
+    const uint16_t copy = options->copy == COPY_ZERO                            ? XDP_ZEROCOPY
+                          : options->copy == COPY_FORCE || options->generic_xdp ? XDP_COPY
+                                                                                : 0;
     const struct xsk_socket_config config = { .rx_size = RING_SIZE,
                                               .tx_size = RING_SIZE,
                                               .libbpf_flags = XSK_LIBBPF_FLAGS__INHIBIT_PROG_LOAD,
@@ -678,6 +681,11 @@ static bool open_sockets(struct xsk_transport* self, const struct transport_opti
 
 struct transport* xsk_open(const struct transport_options* options)
 {
+    if (options->generic_xdp && options->copy == COPY_ZERO)
+    {
+        failed("generic XDP always copies: it cannot be used with zero-copy required");
+        return NULL;
+    }
     struct xsk_transport* self = calloc(1, sizeof(*self));
     if (!self)
     {
