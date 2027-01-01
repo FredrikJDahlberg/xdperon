@@ -48,6 +48,10 @@ be sent until the client on the leader's host had it back, replicated:
 The latencies are from an earlier session, with a slower client than the highest rates. Two of the five climbs over UDP
 ended lower.
 
+**Adaptive's own Aeron benchmark**, over UDP and over AF_XDP with xdperon, is in
+[`doc/adaptive-benchmark.md`](doc/adaptive-benchmark.md), beside the figures that they published for Aeron Premium over
+DPDK. It also says how much latency differs from one start to the next.
+
 ## Network cards
 
 Zero-copy is what makes xdperon fast, and it depends on the card's driver. Without it, xdperon copies the packets, which
