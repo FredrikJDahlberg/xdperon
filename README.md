@@ -106,6 +106,8 @@ sudo build/xdperon-ping ping --interface ens5 --transport xdp --peer 10.0.0.12 -
 - **`--busy-poll USEC`** has the polling thread run the driver's receive processing instead of waiting for interrupts.
   Leave it out with zero-copy on ENA, where it is slower: the program's own loop already runs that processing.
 - **`--copy off`** refuses to run without zero-copy. The first line printed says which mode was bound.
+- **`--address-interface NAME`** is for a network card whose packets belong to another interface, which has the IP
+  address, such as a port of a bridge. `--interface` is then the card, where the program is attached, and this the other.
 - `build/xdperon-ping --help` lists the rest.
 
 The two sides are independent, so `udp` on one and `xdp` on the other works too.
@@ -161,6 +163,7 @@ sudo env AERON_DRIVER_DYNAMIC_LIBRARIES=$PWD/build/libxdperon_aeron.so \
 | Variable | Meaning |
 | --- | --- |
 | `XDPERON_INTERFACE` | Required: the interface to use |
+| `XDPERON_ADDRESS_INTERFACE` | The interface that has the address, when that is another: see `--address-interface` above |
 | `XDPERON_QUEUE` | One queue of the interface to use; unset, it receives on all |
 | `XDPERON_COPY` | `auto`, `on`, or `off` to insist on zero-copy |
 | `XDPERON_BUSY_POLL_US`, `XDPERON_GENERIC_XDP=1` | As the options of `xdperon-ping` |

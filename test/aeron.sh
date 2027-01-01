@@ -449,6 +449,26 @@ queues() {
     ip netns exec "${NETWORK}" ethtool -L to-b tx 1
 }
 
+# The interfaces are ports of a bridge on their own host, which has the address.
+address_elsewhere() {
+    local side space device address
+    for side in "${A} veth-a 10.98.0.1" "${B} veth-b 10.98.0.2"; do
+        read -r space device address <<<"${side}"
+        ip -n "${space}" addr flush dev "${device}"
+        ip -n "${space}" link add holder type bridge
+        ip -n "${space}" link set "${device}" master holder
+        ip -n "${space}" link set holder up
+        ip netns exec "${space}" ethtool -K holder tx off >/dev/null
+        ip -n "${space}" addr add "${address}/24" dev holder
+    done
+    ping_pong "ping, address elsewhere" xdp xdp 5000 100 XDPERON_ADDRESS_INTERFACE=holder
+    for side in "${A} veth-a 10.98.0.1" "${B} veth-b 10.98.0.2"; do
+        read -r space device address <<<"${side}"
+        ip -n "${space}" link del holder
+        ip -n "${space}" addr add "${address}/24" dev "${device}"
+    done
+}
+
 # refused <name> <message> <variables...>
 refused() {
     local name="$1" message="$2"
@@ -472,6 +492,7 @@ run() {
         ping_pong "ping, udp to xdp" udp xdp 5000 100
         ping_pong "ping, 20,000 bytes" xdp xdp 5000 20000
         ping_pong "ping, generic xdp" xdp xdp 5000 100 XDPERON_GENERIC_XDP=1
+        address_elsewhere
         ;;
     stream)
         # The default window, 128 KB, would set the rate for both. This one

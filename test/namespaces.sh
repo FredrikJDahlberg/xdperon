@@ -73,6 +73,28 @@ run "udp ping, xdp pong"      "--transport xdp"                 "--transport udp
 run "xdp, 1458 bytes"         "--transport xdp"                 "--transport xdp --size 1458"
 run "xdp, 24 bytes"           "--transport xdp"                 "--transport xdp --size 24"
 
+# An interface whose address is on another: here the bridge that it is a port of.
+for side in a b; do
+    ip -n "xdperon-${side}" addr flush dev "veth-${side}"
+    ip -n "xdperon-${side}" link add "bridge-${side}" type bridge
+    ip -n "xdperon-${side}" link set "veth-${side}" master "bridge-${side}"
+    ip -n "xdperon-${side}" link set "bridge-${side}" up
+    ip netns exec "xdperon-${side}" ethtool -K "bridge-${side}" tx off >/dev/null
+done
+ip -n xdperon-a addr add 10.99.0.1/24 dev bridge-a
+ip -n xdperon-b addr add 10.99.0.2/24 dev bridge-b
+if ip netns exec xdperon-b timeout 5 "${PING}" pong --interface veth-b --transport xdp >"${OUT}/none" 2>&1 ||
+    ! grep -q "cannot read the IPv4 address of veth-b" "${OUT}/none"; then
+    fail "an interface without an address was not refused"
+fi
+run "xdp, address elsewhere"  "--transport xdp --address-interface bridge-b" \
+    "--transport xdp --address-interface bridge-a"
+for side in a b; do
+    ip -n "xdperon-${side}" link del "bridge-${side}"
+done
+ip -n xdperon-a addr add 10.99.0.1/24 dev veth-a
+ip -n xdperon-b addr add 10.99.0.2/24 dev veth-b
+
 # The example of a program on the library alone.
 rm -f "${OUT}"/*
 ip netns exec xdperon-b "${DATAGRAMS}" veth-b 40200 >"${OUT}/echo" 2>&1 &
