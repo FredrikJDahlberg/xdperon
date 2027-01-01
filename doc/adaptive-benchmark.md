@@ -16,7 +16,7 @@ was lost.
 | C driver, UDP | 30.4 / 59.1 / 112.1 | 58.6 / 128.3 / 162.2 |
 | Java driver, UDP with busy polling, one run | 24.7 / 49.0 / 70.4 | 43.1 / 86.9 / 184.8 |
 | C driver, UDP with busy polling, one run | 23.4 / 45.2 / 61.4 | 44.3 / 90.5 / 178.0 |
-| **C driver, AF_XDP with xdperon** | **21.2 / 30.3 / 33.7** | **31.4 / 44.7 / 51.6**, and one slow run, below |
+| **C driver, AF_XDP with xdperon** | **21.2 / 30.3 / 33.7** | **31.4 / 44.7 / 51.6**, and one slow run in three; 1 start in 30 later, below |
 | *Adaptive:* Java driver, UDP | 21 / 32 / 46 | 30 / 57 / 206 |
 | *Adaptive:* C driver, UDP | 22 / 43 / 60 | 35 / 84 / 413 |
 | *Adaptive:* Aeron Premium, DPDK | 24 / 29 / 31 | 30 / 39 / 43 |
@@ -68,10 +68,45 @@ as fast as their fastest. So whatever it was, it was there when the measuring be
 - Earlier tests could not have shown it. Aeron over AF_XDP had no slow run in 30 at 800k a second, but with 100-byte
   messages, and its runs at 1M and more were mostly of 3 s.
 
-Three runs cannot tell how often it happens. `ec2/session.sh starts` is for that, and has not been run yet: it starts the
-same benchmark afresh 30 times over UDP and 30 over AF_XDP, taking turns, for 10 s each at 1M, and lists every run. It is
-a test of its own. Adaptive's benchmark stays as it is, and results of the two are not to be mixed, as the warm-up and
-the runs are shorter.
+Three runs cannot tell how often it happens, hence the next test.
+
+### Thirty starts of each at 1M
+
+`ec2/session.sh starts` starts the same benchmark afresh 30 times over UDP and 30 over AF_XDP, taking turns, at 1M, with
+10 s of warm-up and 10 s measured. It is a test of its own: Adaptive's benchmark stays as it is, and results of the two
+are not to be mixed. Run on 1 January 2027 on a third pair of hosts, set up as the second and as close, 17.0 µs by
+`xdperon-ping`. UDP was without busy polling. No message was lost.
+
+| | C driver, UDP | C driver, AF_XDP |
+| --- | --- | --- |
+| Normal | 17 starts, p50 59 to 62 µs | **29 starts, p50 30 to 33 µs** |
+| Slow | 10 starts, p50 77 to 95 µs | 1 start, p50 87.6 µs |
+| Collapsed | 3 starts, p50 about 6,050 µs | none |
+
+Medians in µs of the starts of each kind:
+
+| | Fastest message | p10 | p50 | p90 | p99 |
+| --- | --- | --- | --- | --- | --- |
+| UDP, normal | 37.2 | 52.1 | 59.9 | 79.6 | 131.8 |
+| UDP, slow | 41.8 | 68.6 | 87.3 | 118.1 | 162.1 |
+| AF_XDP, normal | 20.9 | 27.5 | 31.0 | 36.3 | 42.8 |
+| AF_XDP, slow | 29.7 | 74.5 | 87.6 | 104.0 | 119.9 |
+
+The kinds are told apart by the gaps in p50, between 62 and 77 µs for UDP and between 33 and 88 for AF_XDP. The script's
+own mark, 1.5 times the lowest, leaves out most of the slow ones over UDP.
+
+- **The slow state is real, and not AF_XDP's alone.** It came back on other hosts, and over UDP in 13 starts of 30,
+  counting the collapsed ones. So its cause is probably in what the two share: Aeron, the benchmark or the hosts.
+- **Over AF_XDP it is much rarer**, 1 start in 30. That is too few to give a rate: anything up to about one in six fits.
+  When it comes, AF_XDP is as slow as a slow start over UDP.
+- **It shows in the packets.** The slow start over AF_XDP sent 2.95 million on the logged host, where the 29 normal ones
+  sent 3.58 to 3.70, and received 4.89 million instead of 4.40 to 4.59. The slow run above differed by nearly
+  the same shares. So the two hosts settle into another rhythm, with messages bundled more one way and less the other.
+- **The collapse is probably a full window.** At 1M a second, 6 ms are some 6,000 messages or 2 MB, and the benchmark
+  sets Aeron's window and socket buffers to 2 MB. That was not checked.
+- Again no core in use lost more than 50 ms of CPU time, and no limit of AWS's was exceeded.
+
+What makes a start slow is not known. Only one host's counters are logged; both would show which side falls behind.
 
 ### An earlier pair of hosts
 
