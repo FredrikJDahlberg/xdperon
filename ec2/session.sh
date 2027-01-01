@@ -11,6 +11,9 @@
 #   ec2/session.sh down     removes what `up` created, but for its placement group, which is free
 #
 #   TYPE=c6in.8xlarge  CORES=16  AZ=us-east-1a  MINUTES=45 (the instances terminate themselves after this)
+#   RELEASE=24.04      of Ubuntu, or 22.04
+#   ISOLATE=5-8        cores that the kernel keeps for what is pinned there, after a restart during `up` (default: none).
+#                      These are the media driver's and the client's in `aeron` and `harness`
 #   RATES="100000"  REPEATS=5  SECONDS_EACH=10  CONFIGS="udp udp-tuned udp-poll xdp xdp-poll"
 #   ENA_DRIVER="ena_linux_3.0.0 443c002ee8f2e195457414026880806d6a91a788"   a release and commit of Amazon's driver to
 #                      build and load at `up`, for zero-copy (default: the kernel's own)
@@ -50,7 +53,10 @@ NAME=xdperon
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${ROOT}/build/ec2"
 STATE="${WORK}/state"
-AMI_PARAMETER=/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+RELEASE="${RELEASE:-24.04}"
+DISK=gp3
+[[ "${RELEASE}" != 22.04 ]] || DISK=gp2 # only in the image's name
+AMI_PARAMETER="/aws/service/canonical/ubuntu/server/${RELEASE}/stable/current/amd64/hvm/ebs-${DISK}/ami-id"
 
 die() {
     echo "session.sh: $*" >&2
@@ -96,6 +102,38 @@ run_instances() { # run_instances <extra arguments>
         --instance-initiated-shutdown-behavior terminate \
         --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=10,VolumeType=gp3,DeleteOnTermination=true}' \
         --tag-specifications "$(tags instance)" "$(tags volume)" "$@"
+}
+
+# What an instance does at its first start. Its end is planned again after each start, as a restart forgets that.
+user_data() {
+    local end
+    end=$(($(date +%s) + MINUTES * 60))
+    cat <<EOF
+#!/bin/bash
+cat >/usr/local/sbin/xdperon-end <<'END'
+#!/bin/bash
+left=\$(((${end} - \$(date +%s)) / 60))
+shutdown -h "+\$((left > 0 ? left : 0))"
+END
+chmod +x /usr/local/sbin/xdperon-end
+cat >/etc/systemd/system/xdperon-end.service <<'END'
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/xdperon-end
+[Install]
+WantedBy=multi-user.target
+END
+systemctl enable xdperon-end.service
+/usr/local/sbin/xdperon-end
+EOF
+    [[ -n "${ISOLATE:-}" ]] || return 0
+    cat <<EOF
+cat >/etc/default/grub.d/99-xdperon.cfg <<'END'
+GRUB_CMDLINE_LINUX_DEFAULT="\$GRUB_CMDLINE_LINUX_DEFAULT isolcpus=managed_irq,domain,${ISOLATE} rcu_nocbs=${ISOLATE}"
+END
+update-grub
+reboot
+EOF
 }
 
 plan() {
@@ -149,7 +187,7 @@ up() {
         aws ec2 create-placement-group --group-name "${NAME}" --strategy cluster \
             --tag-specifications "$(tags placement-group)" >/dev/null
 
-    printf '#!/bin/bash\nshutdown -h +%s\n' "${MINUTES}" >"${WORK}/user-data"
+    user_data >"${WORK}/user-data"
     local ids
     ids="$(run_instances --image-id "${ami}" --key-name "${NAME}" --subnet-id "${SUBNET}" \
         --security-group-ids "${GROUP}" --associate-public-ip-address \
@@ -187,11 +225,14 @@ address() { # address <instance> <PublicIpAddress|PrivateIpAddress>
 
 set_up() { # set_up <public address>
     local attempt
-    for attempt in $(seq 40); do
-        on "$1" true 2>/dev/null && break
-        [[ "${attempt}" -lt 40 ]] || die "$1 does not answer ssh"
+    for attempt in $(seq 80); do
+        on "$1" "grep -q '${ISOLATE:+isolcpus=managed_irq,domain,${ISOLATE} }' /proc/cmdline" 2>/dev/null && break
+        [[ "${attempt}" -lt 80 ]] || die "$1 does not answer ssh${ISOLATE:+, or has not isolated its cores}"
+        on "$1" -O exit 2>/dev/null || true # a restart breaks the shared connection
         sleep 3
     done
+    on "$1" "timeout 60 bash -c 'until test -e /run/systemd/shutdown/scheduled; do sleep 1; done'" ||
+        die "$1 would not end by itself"
     COPYFILE_DISABLE=1 tar -C "${ROOT}" --exclude ./build --exclude ./.git -czf - . |
         on "$1" 'mkdir -p xdperon && tar -C xdperon -xzf -'
     if [[ -n "${ENA_DRIVER:-}" ]]; then
@@ -459,5 +500,5 @@ down() {
 
 case "${1:-}" in
     plan | up | run | aeron | limit | contents | harness | down) "$1" ;;
-    *) sed -n '2,26s/^# \{0,1\}//p' "$0" && exit 2 ;;
+    *) sed -n '2,29s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac

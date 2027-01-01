@@ -31,6 +31,9 @@ AERON=/usr/local/src/aeron
 AERON_LOG=/run/xdperon-aeron.log
 AERON_CLIENT_CORE=8 # 5 to 7 are the driver's
 HARNESS=/opt/aeron-benchmarks
+RELEASE="$(sed -n 's/^VERSION_ID="\(.*\)"/\1/p' /etc/os-release)"
+OUR_CFLAGS="-O2 -g"
+[[ "${RELEASE}" != 22.04 ]] || OUR_CFLAGS="${OUR_CFLAGS} -Wno-maybe-uninitialized" # its gcc is wrong about one
 export AERON_DIR=/dev/shm/xdperon
 [[ ! -f /run/xdperon-interface ]] || INTERFACE="$(cat /run/xdperon-interface)"
 
@@ -41,12 +44,17 @@ driver() {
     cloud-init status --wait >/dev/null || true
     apt-get update -q
     apt-get install -y -q --no-install-recommends gcc git libc6-dev make "linux-headers-$(uname -r)"
+    local compiler=gcc
+    if [[ "${RELEASE}" == 22.04 ]]; then # its later kernels are built with a later gcc than its own
+        compiler=gcc-12
+        apt-get install -y -q --no-install-recommends gcc-12
+    fi
     git clone -q --depth 1 --branch "${tag}" https://github.com/amzn/amzn-drivers.git "${source}"
     [[ "$(git -C "${source}" rev-parse HEAD)" == "${commit}" ]] || {
         echo "${tag} is not at ${commit}" >&2
         exit 1
     }
-    make -C "${source}/kernel/linux/ena" -j "$(nproc)"
+    make -C "${source}/kernel/linux/ena" -j "$(nproc)" "CC=${compiler}"
     systemd-run --collect --unit=ena-swap bash -c "
         sleep 1
         rmmod ena
@@ -59,15 +67,20 @@ setup() {
     export DEBIAN_FRONTEND=noninteractive
     cloud-init status --wait >/dev/null || true
     apt-get update -q
-    apt-get install -y -q --no-install-recommends clang ethtool gcc iproute2 libbpf-dev libc6-dev libxdp-dev \
-        linux-libc-dev make
-    make clean all unit CFLAGS="-O2 -g" || make clean all # the unit tests want libasan, which gcc may not bring
+    apt-get install -y -q --no-install-recommends clang ethtool gcc iproute2 libc6-dev linux-libc-dev make
+    if [[ "${RELEASE}" == 22.04 ]]; then
+        xdp_libraries
+    else
+        apt-get install -y -q --no-install-recommends libbpf-dev libxdp-dev
+    fi
+    # The unit tests want libasan, which gcc may not bring.
+    make clean all unit "CFLAGS=${OUR_CFLAGS}" || make clean all "CFLAGS=${OUR_CFLAGS}"
 
     INTERFACE="$(ip -o route show default | awk '{print $5; exit}')"
     echo "${INTERFACE}" >/run/xdperon-interface
 
     systemctl disable --now irqbalance 2>/dev/null || true
-    sysctl -q -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+    sysctl -q -w net.core.rmem_max=16777216 net.core.wmem_max=16777216 vm.swappiness=0
     ethtool -c "${INTERFACE}" >/run/xdperon-coalescing # as it came
     ip link set "${INTERFACE}" mtu 1500
     ethtool -L "${INTERFACE}" combined 1
@@ -168,8 +181,26 @@ stop() {
     cat "${LOG}"
 }
 
+# Ubuntu 22.04 has no libxdp, and too old a libbpf for it: those of 24.04, from their sources.
+xdp_libraries() {
+    local sources=/usr/local/src
+    local to=(PREFIX=/usr "LIBDIR=/usr/lib/$(gcc -print-multiarch)")
+    apt-get install -y -q --no-install-recommends ca-certificates git libelf-dev llvm m4 pkg-config zlib1g-dev
+    git clone -q --depth 1 --branch v1.3.0 https://github.com/libbpf/libbpf.git "${sources}/libbpf"
+    git clone -q --depth 1 --branch v1.4.2 https://github.com/xdp-project/xdp-tools.git "${sources}/xdp-tools"
+    [[ "$(git -C "${sources}/libbpf" rev-parse HEAD)" == 20c0a9e3d7e7d4aeb283eae982543c9cacc29477 &&
+        "$(git -C "${sources}/xdp-tools" rev-parse HEAD)" == 009f4568dfe240c777394f79b67f512d15a5c49c ]] || {
+        echo "libbpf or xdp-tools is not at the expected commit" >&2
+        exit 1
+    }
+    make -s -C "${sources}/libbpf/src" -j "$(nproc)" install install_uapi_headers "${to[@]}"
+    (cd "${sources}/xdp-tools" && ./configure && make -s libxdp && make -s libxdp_install "${to[@]}")
+    ldconfig
+}
+
 describe() {
     uname -r
+    cat /proc/cmdline
     lscpu | grep 'Model name'
     ethtool -i "${INTERFACE}" | grep -E '^(driver|version|firmware)'
     cat /run/xdperon-coalescing
@@ -196,8 +227,8 @@ aeron-setup() {
 }
 
 transport() {
-    make aeron build/aeron-ping build/content AERON="${AERON}"
-    [[ ! -d base ]] || make -C base aeron AERON="${AERON}"
+    make aeron build/aeron-ping build/content AERON="${AERON}" "CFLAGS=${OUR_CFLAGS}"
+    [[ ! -d base ]] || make -C base aeron AERON="${AERON}" "CFLAGS=${OUR_CFLAGS}"
 }
 
 # Every configuration has a window for full rate and threads that never sleep, each on a core of its own.
