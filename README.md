@@ -50,8 +50,9 @@ ended lower.
 
 ## Network cards
 
-Zero-copy is what makes xdperon fast, and it depends on the card's driver. Without it, packets are copied; set
-`XDPERON_COPY=off`, or `--copy off`, to be refused instead.
+Zero-copy is what makes xdperon fast, and it depends on the card's driver. Without it, xdperon copies the packets, which
+is slower, and by default it starts all the same. **Where latency matters, set `XDPERON_COPY=off`**, or `--copy off` for
+`xdperon-ping`: then it does not start without zero-copy.
 
 | Card | Driver | Zero-copy | Tried with |
 | --- | --- | --- | --- |
@@ -187,7 +188,7 @@ user with three capabilities. The applications need none.
 | `XDPERON_INTERFACE` | Required: the interface to use |
 | `XDPERON_ADDRESS_INTERFACE` | The interface that has the address, when that is another: see `--address-interface` above |
 | `XDPERON_QUEUE` | One queue of the interface to use; unset, it receives on all |
-| `XDPERON_COPY` | `auto`, `on`, or `off` to insist on zero-copy |
+| `XDPERON_COPY` | `off` to insist on zero-copy, as is best where latency matters; `on` to copy; `auto`, the default, takes either |
 | `XDPERON_BUSY_POLL_US`, `XDPERON_GENERIC_XDP=1` | As the options of `xdperon-ping` |
 | `XDPERON_REPORT=1` | Prints on closing what AF_XDP and the kernel each carried |
 | `XDPERON_COUNTER_TYPE` | The type of its counters, 7880 unless another program on the driver has that or the next |
