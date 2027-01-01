@@ -99,7 +99,7 @@ configure() {
             aeron-java | aeron-xdp | aeron-xdp-2q | aeron-xdp-base)
             usecs_rx=0 usecs_tx=0 adaptive=off
             ;;
-        udp-read | aeron-read | aeron-dedicated-read)
+        udp-read | aeron-read | aeron-dedicated-read | aeron-java-read | aeron-udp-read)
             usecs_rx=0 usecs_tx=0 adaptive=off busy_read=50
             ;;
         *)
@@ -402,7 +402,7 @@ harness-log() {
 
 harness() { # harness <config> <rate> <bytes> <warm-up seconds> <seconds> <pong's address> <this address>
     local driver=c java cores side
-    [[ "$1" != harness-java ]] || driver=java
+    [[ "$1" != harness-java* ]] || driver=java
     java="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
     # The conductor's, sender's, receiver's and client's cores, and those for the rest.
     read -r -a cores <<<"${HARNESS_CORES:-7 5 6 8 9-$(($(getconf _NPROCESSORS_ONLN) - 1))}"
