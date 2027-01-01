@@ -17,7 +17,10 @@
 #   host.sh aeron-counters-check                   prints xdperon's counters; fails if they tell of trouble
 #   host.sh harness-setup <archive>                Adaptive's benchmarks, as built by their deployTar
 #   host.sh harness-key | harness-trust <key>      lets their script on one host reach both by ssh, as root
-#   host.sh harness-prepare <config> [sampled]     for the media driver that their script starts next
+#   host.sh harness-prepare <config> [sampled [source port [peer]]]     for the media driver that their script starts
+#                                                  next. With a source port, that is the driver's for what it sends, and
+#                                                  ports.c measures others beside it: to the peer, or answering it
+#   host.sh harness-ports                          what ports.c measured
 #   host.sh harness-samples                        that driver's counters, each second of the run, when sampled
 #   host.sh harness-log                            what that driver's settings were, and what it printed
 #   host.sh harness <config> <rate> <bytes> <warm-up seconds> <seconds> <pong's address> <this address>
@@ -393,9 +396,27 @@ harness-prepare() {
     echo "${core}" >"/proc/irq/$(interrupt)/smp_affinity_list"
     echo "${config}" >/run/xdperon-harness
     rm -rf /dev/shm/aeron
-    rm -f /run/xdperon-samples
+    rm -f /run/xdperon-samples /run/xdperon-ports
+    echo "${3:-}" >/run/xdperon-source-port
+    echo "${4:-}" >/run/xdperon-ports-peer
+    if [[ -n "${3:-}" ]]; then
+        [[ -x build/ports ]] || gcc -O2 -Wall -Wextra -Werror -o build/ports ec2/ports.c
+        [[ -s build/source-port.so ]] ||
+            gcc -O2 -Wall -Wextra -Werror -shared -fPIC -o build/source-port.so ec2/source-port.c -ldl
+        if [[ -z "${4:-}" ]] && ! pgrep -x ports >/dev/null; then # not with ||: the list would keep ssh's output open
+            setsid taskset -c "$(ports_core)" build/ports echo "$(this_address)" 14000 >/run/xdperon-echo.log 2>&1 </dev/null &
+        fi
+    fi
     setsid "${PWD}/ec2/host.sh" harness-settle "${config/#harness/aeron}" "${core}" "${2:-}" "${defer}" \
         >/run/xdperon-harness.log 2>&1 </dev/null &
+}
+
+ports_core() { # the last one, which ISOLATE should have too
+    echo $(($(getconf _NPROCESSORS_ONLN) - 1))
+}
+
+this_address() {
+    ip -4 -o addr show dev "${INTERFACE}" | awk '{sub("/.*", "", $4); print $4; exit}'
 }
 
 # The number of the first queue's interrupt.
@@ -454,7 +475,12 @@ harness-settle() {
     for thread in "/proc/${driver}"/task/*; do
         echo "thread $(<"${thread}/comm"): $(taskset -cp "${thread##*/}" | sed 's/.*: /cores /')"
     done
+    # From here it is some 8 s of warm-up at a low rate and then the 10 s that are measured.
+    [[ ! -s /run/xdperon-ports-peer || -z "$(</run/xdperon-ports-peer)" ]] ||
+        taskset -c "$(ports_core)" build/ports ping "$(this_address)" "$(</run/xdperon-ports-peer)" 14000 42000 20 100 19 \
+            >/run/xdperon-ports 2>&1 &
     [[ "${3:-}" != sampled ]] || sample "${driver}" "$2" >/run/xdperon-samples 2>&1
+    wait
 }
 
 # sample <driver> <interrupt's core>: once a second until it ends, what the interface and Aeron have counted, how far
@@ -470,6 +496,9 @@ sample() {
         timeout 1 "${AERON}/build/binaries/AeronStat" -d /dev/shm/aeron -w false 2>/dev/null |
             grep -E ' - (Bytes (sent|received)|NAKs|Retransmits|Status Mess|Sender flow|[A-Z][a-z]+ (max|work) cycle|(pub|snd|sub|rcv)-|xdperon: (datagrams|times))' ||
             true
+        echo "clock $(awk '/^cpu MHz/ {printf "%d ", $4}' /proc/cpuinfo)" # of each core, in MHz
+        echo "threads $(ps -L -o psr=,pcpu=,comm= -p "$(pgrep -fn '^[^ ]*java .*io\.aeron\.benchmarks\.')" 2>/dev/null |
+            sort -k2 -rn | head -3 | tr -s '\n ' '; ')" # the application's busiest: core, share, name
         # Pages used for the first time, and those of them read from a disk: by the driver, then by the application.
         echo "faults $(faults "$1") $(faults "$(pgrep -fn '^[^ ]*java .*io\.aeron\.benchmarks\.')")"
         sleep 1
@@ -479,6 +508,10 @@ sample() {
 faults() { # faults <process, or nothing>
     cat "/proc/${1:-none}/stat" 2>/dev/null |
         awk '{sub(/.*\) /, ""); print $8, $10; found = 1} END {if (!found) print "- -"}'
+}
+
+harness-ports() {
+    cat /run/xdperon-ports
 }
 
 harness-samples() {
@@ -496,7 +529,10 @@ harness() { # harness <config> <rate> <bytes> <warm-up seconds> <seconds> <pong'
     [[ "$1" != harness-java* ]] || driver=java
     java="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
     # The conductor's, sender's, receiver's and client's cores, and those for the rest.
-    read -r -a cores <<<"${HARNESS_CORES:-7 5 6 8 9-$(($(getconf _NPROCESSORS_ONLN) - 1))}"
+    local last
+    last="$(ports_core)"
+    [[ -z "$(cat /run/xdperon-source-port 2>/dev/null)" ]] || last=$((last - 1)) # that one is for ports.c
+    read -r -a cores <<<"${HARNESS_CORES:-7 5 6 8 9-${last}}"
     for side in CLIENT SERVER; do
         export "SSH_${side}_USER=root" "SSH_${side}_KEY_FILE=/root/.ssh/harness" "${side}_JAVA_HOME=${java}" \
             "${side}_BENCHMARKS_PATH=${HARNESS}" "${side}_CPU_NODE=0" "${side}_DRIVER_CONDUCTOR_CPU_CORE=${cores[0]}" \
@@ -520,7 +556,7 @@ shift
 case "${command}" in
     aeron-setup | aeron-driver | aeron-pong | aeron-ping | aeron-subscribe | aeron-publish | aeron-content | \
         aeron-counters-check | aeron-stop | harness-setup | harness-key | harness-trust | harness-prepare | \
-        harness-settle | harness-log | harness-samples | harness)
+        harness-settle | harness-log | harness-samples | harness-ports | harness)
         "${command}" "$@"
         ;;
     driver | setup | transport | ping | pong | stop | describe) "${command}" "$@" ;;

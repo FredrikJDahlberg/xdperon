@@ -10,6 +10,8 @@
 #   ec2/session.sh harness  Adaptive's own echo benchmark over each transport, run by their scripts
 #   ec2/session.sh starts   the same benchmark started afresh many times and run briefly, to find starts that stay slow.
 #                           Samples the counters of both hosts each second, to see where such a start falls behind
+#   ec2/session.sh ports    starts over AF_XDP with a source port each, and pings from other ports beside them, to see
+#                           whether a slow start is slow for its ports or for all. Needs the last core in ISOLATE too
 #   ec2/session.sh down     removes what `up` created, but for its placement group, which is free
 #
 #   TYPE=c6in.8xlarge  CORES=16  AZ=us-east-1a  MINUTES=45 (the instances terminate themselves after this)
@@ -496,6 +498,38 @@ starts() {
     harness starts
 }
 
+# Starts over AF_XDP with a fixed source port each, and round trips from 20 other ports beside them, to see whether a
+# slow start is slow for its ports or for all. ports.py says which port is next: new ones until some were slow, and then
+# those again, in turn with usual ones. Ends after PORTS_MINUTES in any case.
+ports() {
+    load_state
+    local file set end config=harness-xdp pong p50
+    end=$(($(date +%s) + ${PORTS_MINUTES:-35} * 60))
+    file="${WORK}/ports-$(date -u +%Y%m%dT%H%M%SZ).txt"
+    echo "# ${TYPE} ${AZ} ${VERSIONS:-}, ${HARNESS_BYTES} bytes" >"${file}"
+    : >"${file}.ports"
+    while set="$("${ROOT}/ec2/ports.py" next "${file}.ports")" && [[ -n "${set}" && $(date +%s) -lt ${end} ]]; do
+        on "${PONG_HOST}" "sudo xdperon/ec2/host.sh harness-prepare ${config} sampled $((41000 + set))" \
+            >>"${file}.drivers" 2>&1 &
+        pong=$!
+        on "${PING_HOST}" "sudo xdperon/ec2/host.sh harness-prepare ${config} sampled $((41000 + set)) ${PONG_IP}" \
+            >>"${file}.drivers" 2>&1 || die "${config} failed: ${file}.drivers"
+        wait "${pong}" || die "${config} failed: ${file}.drivers"
+        echo "== ${config} 1M" | tee -a "${file}.drivers" >>"${file}"
+        on "${PING_HOST}" "sudo xdperon/ec2/host.sh harness ${config} 1M ${HARNESS_BYTES} 10 10 ${PONG_IP} ${PING_IP}" \
+            >>"${file}" 2>&1 || die "${config} failed: see ${file}"
+        both harness-log >>"${file}.drivers" 2>&1 || true
+        samples "${config} 1M" >>"${file}.samples"
+        p50="$("${ROOT}/ec2/summary.py" --each "${file}" | awk -v run="$(grep -c '^== ' "${file}")" \
+            '$1 == "1M" && $3 == run {print $6}')"
+        [[ -n "${p50}" ]] || die "no result: see ${file} and ${file}.drivers"
+        echo "== ${set} ${p50}" >>"${file}.ports"
+        on "${PING_HOST}" "sudo xdperon/ec2/host.sh harness-ports" >>"${file}.ports"
+        echo "$(date -u +%H:%M:%S) port $((41000 + set)): p50 ${p50}"
+    done
+    echo "results: ${file}"
+}
+
 down() {
     load_state
     local ids="${PING_ID:-} ${PONG_ID:-}"
@@ -531,6 +565,6 @@ down() {
 }
 
 case "${1:-}" in
-    plan | up | run | aeron | limit | contents | harness | starts | down) "$1" ;;
+    plan | up | run | aeron | limit | contents | harness | starts | ports | down) "$1" ;;
     *) sed -n '2,36s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac
