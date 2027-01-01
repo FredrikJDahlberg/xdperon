@@ -64,7 +64,8 @@ is slower, and by default it starts all the same. **Where latency matters, set `
 | Mellanox ConnectX-4 Lx, in Azure | `mlx5_core` | Yes | Aeron and `xdperon-ping`: that it works, not how fast |
 | Microsoft MANA, in Azure | `mana` | No | `xdperon-ping`: copying lost 3 % of the packets, for a reason not known |
 
-The [runs in Azure](doc/measurements.md#in-azure) were short, on 1 January 2027, with Linux 7.0.
+The [runs in Azure](doc/measurements.md#in-azure) were short, on 1 January 2027, with Linux 7.0, between very small
+virtual machines with two virtual cores each, so they say nothing about speed.
 
 **In Azure** the card needs Accelerated Networking, and shows as an interface of its own beside `eth0`, which has the
 address. Give both: `--interface enP7239s1 --address-interface eth0`, or `XDPERON_INTERFACE` and

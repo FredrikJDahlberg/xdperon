@@ -262,7 +262,9 @@ this, `doc/records/plans/network-settings.md`, also has its Java driver.
 
 On 1 January 2027, to see whether xdperon works on other network cards. Two virtual machines with two virtual cores
 each, Ubuntu 24.04, Linux 7.0.0-1027-azure, Accelerated Networking, and an MTU of 1,500. One run of each, so these show
-what works and not how fast it is. xdperon was attached to the card's interface and took its address from `eth0`.
+what works and not how fast it is. Two cores are also too few to give Aeron's driver, the application and the card's
+interrupts a core each, as in the runs on EC2. xdperon was attached to the card's interface and took its address from
+`eth0`.
 
 ### Mellanox ConnectX-4 Lx
 
