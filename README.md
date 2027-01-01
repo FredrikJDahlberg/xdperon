@@ -48,6 +48,24 @@ be sent until the client on the leader's host had it back, replicated:
 The latencies are from an earlier session, with a slower client than the highest rates. Two of the five climbs over UDP
 ended lower.
 
+## Network cards
+
+Zero-copy is what makes xdperon fast, and it depends on the card's driver. Without it, packets are copied; set
+`XDPERON_COPY=off`, or `--copy off`, to be refused instead.
+
+| Card | Driver | Zero-copy | Tried with |
+| --- | --- | --- | --- |
+| Amazon ENA | `ena`, [Amazon's own](#on-ec2) | Yes | Aeron, a cluster and `xdperon-ping`, at high rates |
+| Mellanox ConnectX-4 Lx, in Azure | `mlx5_core` | Yes | Aeron and `xdperon-ping`: that it works, not how fast |
+| Microsoft MANA, in Azure | `mana` | No | `xdperon-ping`: copying lost 3 % of the packets, for a reason not known |
+
+The [runs in Azure](doc/measurements.md#in-azure) were short, on 1 January 2027, with Linux 7.0.
+
+**In Azure** the card needs Accelerated Networking, and shows as an interface of its own beside `eth0`, which has the
+address. Give both: `--interface enP7239s1 --address-interface eth0`, or `XDPERON_INTERFACE` and
+`XDPERON_ADDRESS_INTERFACE`. `ip link show master eth0` names the card's. Which card a virtual machine gets is
+Azure's choice, and can change when it is stopped and started again.
+
 ## How it uses eBPF
 
 The eBPF program is `core/bpf/xdperon.bpf.c`. It is built into the binaries, and loaded and attached to the interface's
@@ -304,8 +322,8 @@ runs to make are in [`doc/measurements.md`](doc/measurements.md#the-comparison).
 For `xdperon-ping`: IPv4 without options, one peer on the same subnet (or `--peer-mac` with the gateway's address), and
 payloads of 24 to 1,458 bytes.
 
-Not tested: more than two queues under load on a real network card, network cards other than ENA, and more than three
-hosts on a real network.
+Not tested: more than two queues under load on a real network card, the speed on [network cards](#network-cards) other
+than ENA, and more than three hosts on a real network.
 
 ## License
 
