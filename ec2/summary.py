@@ -37,11 +37,11 @@ for line in open(sys.argv[-1], encoding="utf-8"):
 
 if each:
     print("\nround trip in us, run by run")
-    print(f"{'rate':>8}  {'configuration':<22}{'run':>4}{'fastest':>9}{'p10':>8}{'p50':>8}{'p90':>8}{'p99':>8}")
+    print(f"{'rate':>8}  {'configuration':<22}{'run':>4}{'fastest':>9}{'p10':>9}{'p50':>9}{'p90':>9}{'p99':>9}")
     for (rate, config), values in spread.items():
         slow = [value[2] > 1.5 * min(other[2] for other in values) for value in values]
         for number, value in enumerate(values):
-            cells = f"{value[0]:>9.1f}" + "".join(f"{v:>8.1f}" for v in value[1:])
+            cells = "".join(f" {v:>8.1f}" for v in value)
             print(f"{rate:>8}  {config:<22}{number + 1:>4}{cells}{'  slow' if slow[number] else ''}")
         print(f"{rate:>8}  {config:<22}{sum(slow)} of {len(values)} slow")
     sys.exit()

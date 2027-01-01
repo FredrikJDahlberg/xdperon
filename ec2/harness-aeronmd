@@ -15,4 +15,6 @@ if [[ "$(cat /run/xdperon-harness)" == harness-xdp ]]; then
     printf 'aeron.threading.mode=SHARED_NETWORK\naeron.sharednetwork.idle.strategy=noop\n' >/run/xdperon-harness.properties
     set -- "$@" /run/xdperon-harness.properties
 fi
+port="$(cat /run/xdperon-source-port 2>/dev/null || true)"
+[[ -z "${port}" ]] || export SOURCE_PORT="${port}" LD_PRELOAD="${root}/build/source-port.so"
 exec /usr/local/src/aeron/build/binaries/aeronmd "$@"
