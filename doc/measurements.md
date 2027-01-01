@@ -258,6 +258,55 @@ Medians of p50 / p99 in µs with the faster client:
 In the second session of 29 December the AF_XDP runs came after the others, on the same hosts. seqeron's own document of
 this, `doc/records/plans/network-settings.md`, also has its Java driver.
 
+## In Azure
+
+On 1 January 2027, to see whether xdperon works on other network cards. Two virtual machines with two virtual cores
+each, Ubuntu 24.04, Linux 7.0.0-1027-azure, Accelerated Networking, and an MTU of 1,500. One run of each, so these show
+what works and not how fast it is. xdperon was attached to the card's interface and took its address from `eth0`.
+
+### Mellanox ConnectX-4 Lx
+
+Standard_D2s_v4 in East US; driver `mlx5_core`, firmware 14.30. The two were not placed close together, and the 0.8 ms
+of a round trip hides any difference between the transports. 100 bytes at 20,000 a second, unless said otherwise;
+latencies in µs:
+
+| Run | p50 | p99 | p99.9 | Lost |
+| --- | --- | --- | --- | --- |
+| UDP, before the others | 900 | 3,715 | 4,061 | 0 of 140,000 |
+| UDP, after them | 817 | 856 | 872 | 0 of 140,000 |
+| Zero-copy | 819 | 855 | 872 | 0 of 140,000 |
+| Zero-copy, 24 bytes | 814 | 848 | 867 | 0 of 80,000 |
+| Zero-copy, 1,458 bytes | 825 | 863 | 879 | 0 of 80,000 |
+| Zero-copy, busy polling | 813 | 841 | 865 | 0 of 80,000 |
+| Copying | 807 | 845 | 864 | 0 of 140,000 |
+| Generic XDP | 810 | 843 | 862 | 0 of 80,000 |
+| UDP, 200,000 a second | 1,017 | 7,057 | 9,364 | 0 of 800,000 |
+| Zero-copy, 200,000 a second | 836 | 881 | 901 | 0 of 800,000 |
+
+Generic XDP at first sent and received nothing: the kernel had been left to choose, and chose zero-copy. It now always
+copies, and the run shown is with that.
+
+Aeron 1.54.4 over zero-copy: 10,000 round trips of its own ping, 20,000 messages of which every byte was compared, and a
+stream of 600,000 messages of 1,344 bytes, which all arrived. The stream ran at 42,000 messages a second, and at 41,000
+over UDP. AF_XDP carried all but some 200 of the stream's and the comparison's 650,000 datagrams, and the card
+dropped none.
+
+### Microsoft MANA
+
+Standard_D2s_v5 in Sweden Central, in one proximity placement group; driver `mana`. Binding with zero-copy was refused:
+`Operation not supported`. 100 bytes at 20,000 a second:
+
+| Run | p50 | p99 | p99.9 | Lost |
+| --- | --- | --- | --- | --- |
+| UDP, first | 67 | 77 | 88 | 0 of 240,000 |
+| UDP, last | 89 | 47,514 | 55,050 | 4,750 of 140,000 |
+| Copying | 56 | 62 | 71 | 4,545 of 140,000 |
+| Generic XDP | 64 | 71 | 88 | 0 of 140,000 |
+
+The interfaces' own counters of dropped packets account for all that copying lost; why they were dropped is not known.
+113,361 sends were refused as well, and tried again. Attached to `eth0` instead of the card,
+the pings arrived and no reply was sent.
+
 ## The comparison
 
 To repeat the first part, on hosts set up as the readme says under [On EC2](../README.md#on-ec2):

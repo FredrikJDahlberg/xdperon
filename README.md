@@ -48,6 +48,25 @@ be sent until the client on the leader's host had it back, replicated:
 The latencies are from an earlier session, with a slower client than the highest rates. Two of the five climbs over UDP
 ended lower.
 
+## Network cards
+
+Zero-copy is what makes xdperon fast, and it depends on the card's driver. Without it, xdperon copies the packets, which
+is slower, and by default it starts all the same. **Where latency matters, set `XDPERON_COPY=off`**, or `--copy off` for
+`xdperon-ping`: then it does not start without zero-copy.
+
+| Card | Driver | Zero-copy | Tried with |
+| --- | --- | --- | --- |
+| Amazon ENA | `ena`, [Amazon's own](#on-ec2) | Yes | Aeron, a cluster and `xdperon-ping`, at high rates |
+| Mellanox ConnectX-4 Lx, in Azure | `mlx5_core` | Yes | Aeron and `xdperon-ping`: that it works, not how fast |
+| Microsoft MANA, in Azure | `mana` | No | `xdperon-ping`: copying lost 3 % of the packets, for a reason not known |
+
+The [runs in Azure](doc/measurements.md#in-azure) were short, on 1 January 2027, with Linux 7.0.
+
+**In Azure** the card needs Accelerated Networking, and shows as an interface of its own beside `eth0`, which has the
+address. Give both: `--interface enP7239s1 --address-interface eth0`, or `XDPERON_INTERFACE` and
+`XDPERON_ADDRESS_INTERFACE`. `ip link show master eth0` names the card's. Which card a virtual machine gets is
+Azure's choice, and can change when it is stopped and started again.
+
 ## How it uses eBPF
 
 The eBPF program is `core/bpf/xdperon.bpf.c`. It is built into the binaries, and loaded and attached to the interface's
@@ -92,7 +111,8 @@ sudo apt-get install clang gcc make libbpf-dev libxdp-dev linux-libc-dev
 make                      # build/xdperon-ping and build/libxdperon.a
 ```
 
-It needs root, for loading the XDP program, and Linux 5.11 or later for `--busy-poll` with AF_XDP.
+It needs root, or [three capabilities](doc/ordinary-user.md), for loading the XDP program, and Linux 5.11 or later for
+`--busy-poll` with AF_XDP.
 
 ## Measuring with xdperon-ping
 
@@ -106,6 +126,8 @@ sudo build/xdperon-ping ping --interface ens5 --transport xdp --peer 10.0.0.12 -
 - **`--busy-poll USEC`** has the polling thread run the driver's receive processing instead of waiting for interrupts.
   Leave it out with zero-copy on ENA, where it is slower: the program's own loop already runs that processing.
 - **`--copy off`** refuses to run without zero-copy. The first line printed says which mode was bound.
+- **`--address-interface NAME`** is for a network card whose packets belong to another interface, which has the IP
+  address, such as a port of a bridge. `--interface` is then the card, where the program is attached, and this the other.
 - `build/xdperon-ping --help` lists the rest.
 
 The two sides are independent, so `udp` on one and `xdp` on the other works too.
@@ -158,11 +180,15 @@ sudo env AERON_DRIVER_DYNAMIC_LIBRARIES=$PWD/build/libxdperon_aeron.so \
     AERON_THREADING_MODE=SHARED_NETWORK XDPERON_INTERFACE=ens5 aeronmd
 ```
 
+The driver need not run as root: [`doc/ordinary-user.md`](doc/ordinary-user.md) has a systemd service for an ordinary
+user with three capabilities. The applications need none.
+
 | Variable | Meaning |
 | --- | --- |
 | `XDPERON_INTERFACE` | Required: the interface to use |
+| `XDPERON_ADDRESS_INTERFACE` | The interface that has the address, when that is another: see `--address-interface` above |
 | `XDPERON_QUEUE` | One queue of the interface to use; unset, it receives on all |
-| `XDPERON_COPY` | `auto`, `on`, or `off` to insist on zero-copy |
+| `XDPERON_COPY` | `off` to insist on zero-copy, as is best where latency matters; `on` to copy; `auto`, the default, takes either |
 | `XDPERON_BUSY_POLL_US`, `XDPERON_GENERIC_XDP=1` | As the options of `xdperon-ping` |
 | `XDPERON_REPORT=1` | Prints on closing what AF_XDP and the kernel each carried |
 | `XDPERON_COUNTER_TYPE` | The type of its counters, 7880 unless another program on the driver has that or the next |
@@ -297,8 +323,8 @@ runs to make are in [`doc/measurements.md`](doc/measurements.md#the-comparison).
 For `xdperon-ping`: IPv4 without options, one peer on the same subnet (or `--peer-mac` with the gateway's address), and
 payloads of 24 to 1,458 bytes.
 
-Not tested: more than two queues under load on a real network card, network cards other than ENA, and more than three
-hosts on a real network.
+Not tested: more than two queues under load on a real network card, the speed on [network cards](#network-cards) other
+than ENA, and more than three hosts on a real network.
 
 ## License
 

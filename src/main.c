@@ -33,6 +33,7 @@ struct message
 struct arguments
 {
     struct transport_options transport;
+    const char* address_interface; // has the local address; the transport's own, unless given
     bool xdp;
     bool ping;
     struct packet_address peer;
@@ -200,6 +201,7 @@ static void usage(FILE* out)
     fputs("usage: xdperon-ping pong|ping --interface NAME [options]\n"
           "  --transport udp|xdp   the kernel's socket or AF_XDP (default udp)\n"
           "  --interface NAME      network interface\n"
+          "  --address-interface NAME  the one with the address, when that is another\n"
           "  --port N              this side's UDP port (default 40100 for pong, 40101 for ping)\n"
           "  --queue N             xdp: use one queue of the interface (default: receive on all)\n"
           "  --copy auto|on|off    xdp: off requires zero-copy (default auto)\n"
@@ -253,6 +255,7 @@ static struct arguments parse_arguments(int argc, char** argv)
 {
     static const struct option options[] = { { "transport", required_argument, NULL, 't' },
                                              { "interface", required_argument, NULL, 'i' },
+                                             { "address-interface", required_argument, NULL, 'I' },
                                              { "port", required_argument, NULL, 'p' },
                                              { "queue", required_argument, NULL, 'q' },
                                              { "copy", required_argument, NULL, 'c' },
@@ -285,6 +288,9 @@ static struct arguments parse_arguments(int argc, char** argv)
                 break;
             case 'i':
                 arguments.transport.interface = optarg;
+                break;
+            case 'I':
+                arguments.address_interface = optarg;
                 break;
             case 'p':
                 arguments.transport.local_port = htons((uint16_t)parse_number("--port", optarg, 1, 65535));
@@ -349,9 +355,13 @@ static struct arguments parse_arguments(int argc, char** argv)
     {
         arguments.transport.local_port = htons(arguments.ping ? 40101 : 40100);
     }
-    if (!find_interface_ip(arguments.transport.interface, &arguments.transport.local_ip))
+    if (!arguments.address_interface)
     {
-        fail("cannot read the IPv4 address of %s: %s", arguments.transport.interface, strerror(errno));
+        arguments.address_interface = arguments.transport.interface;
+    }
+    if (!find_interface_ip(arguments.address_interface, &arguments.transport.local_ip))
+    {
+        fail("cannot read the IPv4 address of %s: %s", arguments.address_interface, strerror(errno));
     }
     return arguments;
 }
@@ -379,7 +389,7 @@ int main(int argc, char** argv)
     if (arguments.ping)
     {
         // Attaching a program can reset the link, so the peer is looked up after it.
-        if (arguments.xdp && !arguments.has_peer_mac && !resolve_mac(arguments.transport.interface, &arguments.peer))
+        if (arguments.xdp && !arguments.has_peer_mac && !resolve_mac(arguments.address_interface, &arguments.peer))
         {
             fail("no MAC address found for the peer: give --peer-mac");
         }

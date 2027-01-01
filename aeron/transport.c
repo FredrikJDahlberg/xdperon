@@ -235,9 +235,14 @@ static int open_engine(aeron_driver_context_t* context)
     }
     options.copy = !copy || strcmp(copy, "auto") == 0 ? COPY_AUTO : strcmp(copy, "on") == 0 ? COPY_FORCE : COPY_ZERO;
 
-    if (!find_interface_ip(interface, &options.local_ip))
+    const char* address_interface = getenv("XDPERON_ADDRESS_INTERFACE");
+    if (!address_interface)
     {
-        AERON_SET_ERR(errno, "cannot read the IPv4 address of %s", interface);
+        address_interface = interface;
+    }
+    if (!find_interface_ip(address_interface, &options.local_ip))
+    {
+        AERON_SET_ERR(errno, "cannot read the IPv4 address of %s", address_interface);
         return -1;
     }
 
