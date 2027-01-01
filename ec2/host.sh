@@ -31,6 +31,8 @@ LOG=/run/xdperon-pong.log
 AERON=/usr/local/src/aeron
 AERON_LOG=/run/xdperon-aeron.log
 AERON_CLIENT_CORE=8 # 5 to 7 are the driver's
+INTERRUPT_CORE=4    # for the configurations of Adaptive's benchmark with -irq. Those with -awake leave it where it is,
+                    # but keep that core from sleeping, and those with -defer also keep the kernel polling the queue
 HARNESS=/opt/aeron-benchmarks
 RELEASE="$(sed -n 's/^VERSION_ID="\(.*\)"/\1/p' /etc/os-release)"
 OUR_CFLAGS="-O2 -g"
@@ -373,14 +375,62 @@ harness-trust() {
 }
 
 harness-prepare() {
-    configure "${1/#harness/aeron}"
-    echo "$1" >/run/xdperon-harness
+    local config="${1%-irq}" core awake=0 defer=
+    [[ "$1" != *-awake && "$1" != *-defer ]] || awake=1
+    [[ "$1" != *-defer ]] || defer=defer
+    config="${config%-awake}"
+    config="${config%-defer}"
+    [[ -s /run/xdperon-interrupt ]] || cat "/proc/irq/$(interrupt)/effective_affinity_list" >/run/xdperon-interrupt
+    core="$(</run/xdperon-interrupt)" # where the driver put it
+    if [[ "$1" == *-irq ]]; then
+        isolate "${INTERRUPT_CORE}"
+        core="${INTERRUPT_CORE}"
+    fi
+    sleep_states "${core}" "${awake}"
+    configure "${config/#harness/aeron}"
+    [[ -z "${defer}" ]] || defer_interrupts
+    echo "${core}" >"/proc/irq/$(interrupt)/smp_affinity_list"
+    echo "${config}" >/run/xdperon-harness
     rm -rf /dev/shm/aeron
     rm -f /run/xdperon-samples
-    setsid "${PWD}/ec2/host.sh" harness-settle "${1/#harness/aeron}" "${2:-}" \
+    setsid "${PWD}/ec2/host.sh" harness-settle "${config/#harness/aeron}" "${core}" "${2:-}" "${defer}" \
         >/run/xdperon-harness.log 2>&1 </dev/null &
 }
 
+# The number of the first queue's interrupt.
+interrupt() {
+    awk -v name="${INTERFACE}-Tx-Rx-0" '$NF == name {sub(":", "", $1); print $1}' /proc/interrupts
+}
+
+# sleep_states <core> <1 to forbid them, 0 to allow them>: all but POLL, which is not a sleep.
+sleep_states() {
+    local state
+    for state in "/sys/devices/system/cpu/cpu$1/cpuidle/state"[1-9]*; do
+        [[ ! -e "${state}/disable" ]] || echo "$2" >"${state}/disable"
+    done
+}
+
+# isolate <core>: keeps every other program off it from now on, as the kernel's isolcpus does, but without a restart.
+isolate() {
+    local group=/sys/fs/cgroup/xdperon-isolated
+    mkdir -p "${group}"
+    [[ "$(<"${group}/cpuset.cpus.partition")" != isolated ]] || return 0
+    echo "$1" >"${group}/cpuset.cpus"
+    echo isolated >"${group}/cpuset.cpus.partition"
+    [[ "$(<"${group}/cpuset.cpus.partition")" == isolated ]] || {
+        echo "core $1 is not isolated: $(<"${group}/cpuset.cpus.partition")" >&2
+        return 1
+    }
+}
+
+# Lets the kernel look at the queue again after 5 us instead of turning the interrupt back on, until it has found nothing
+# 100 times in a row.
+defer_interrupts() {
+    echo 100 >"/sys/class/net/${INTERFACE}/napi_defer_hard_irqs"
+    echo 5000 >"/sys/class/net/${INTERFACE}/gro_flush_timeout"
+}
+
+# harness-settle <config> <interrupt's core> [sampled] [defer]
 # ENA resets its settings when an XDP program is attached, which is when the driver starts: set again in the warm-up.
 harness-settle() {
     for _ in $(seq 600); do
@@ -389,22 +439,30 @@ harness-settle() {
     done
     sleep 2
     configure "$1"
+    [[ -z "${4:-}" ]] || defer_interrupts
+    echo "$2" >"/proc/irq/$(interrupt)/smp_affinity_list"
     settings
+    echo "interrupt: core $2, sleep states off: $(cat "/sys/devices/system/cpu/cpu$2/cpuidle/state"*/disable | tr -d '\n')," \
+        "deferred $(<"/sys/class/net/${INTERFACE}/napi_defer_hard_irqs") times" \
+        "for $(<"/sys/class/net/${INTERFACE}/gro_flush_timeout") ns"
     local thread driver # not the shells and ssh that have its name in their commands
     driver="$(pgrep -xn aeronmd || pgrep -fn '^[^ ]*/java .*io.aeron.driver.MediaDriver')"
     for thread in "/proc/${driver}"/task/*; do
         echo "thread $(<"${thread}/comm"): $(taskset -cp "${thread##*/}" | sed 's/.*: /cores /')"
     done
-    [[ "${2:-}" != sampled ]] || sample "${driver}" >/run/xdperon-samples 2>&1
+    [[ "${3:-}" != sampled ]] || sample "${driver}" "$2" >/run/xdperon-samples 2>&1
 }
 
-# sample <driver>: once a second until it ends, what the interface and Aeron have counted and how far each stage has
-# got. Runs on the cores that are left over, as all but the pinned threads do.
+# sample <driver> <interrupt's core>: once a second until it ends, what the interface and Aeron have counted, how far
+# each stage has got, and how that core has spent its time. Runs on the cores that are left over, as all but the pinned threads do.
 sample() {
     while kill -0 "$1" 2>/dev/null; do
         echo "sample ${EPOCHREALTIME}"
         echo "interface $(<"/sys/class/net/${INTERFACE}/statistics/tx_packets")" \
             "$(<"/sys/class/net/${INTERFACE}/statistics/rx_packets")"
+        echo "interrupt $(<"/proc/irq/$(interrupt)/effective_affinity_list") $(grep "^cpu$2 " /proc/stat)"
+        # How often it has entered each sleep state: POLL, C1, C1E, C6. Waking from the last takes long.
+        echo "sleeps $(cat "/sys/devices/system/cpu/cpu$2/cpuidle/state"*/usage 2>/dev/null | tr '\n' ' ')"
         timeout 1 "${AERON}/build/binaries/AeronStat" -d /dev/shm/aeron -w false 2>/dev/null |
             grep -E ' - (Bytes (sent|received)|NAKs|Retransmits|Status Mess|Sender flow|[A-Z][a-z]+ (max|work) cycle|(pub|snd|sub|rcv)-|xdperon: (datagrams|times))' ||
             true

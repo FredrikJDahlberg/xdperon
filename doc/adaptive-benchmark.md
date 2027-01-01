@@ -99,23 +99,59 @@ own mark, 1.5 times the lowest, leaves out most of the slow ones over UDP.
   counting the collapsed ones. So its cause is probably in what the two share: Aeron, the benchmark or the hosts.
 - **Over AF_XDP it is much rarer**, 1 start in 30. That is too few to give a rate: anything up to about one in six fits.
   When it comes, AF_XDP is as slow as a slow start over UDP.
-- **The echo host is probably the one that falls behind.** At most four of these messages fit in a datagram. Each host
-  sent the same 10.25 million messages, but in the slow start over AF_XDP the echo host put 3.5 into each datagram, where
-  it put 2.8 to 2.9 in the normal ones, and the client 2.1 instead of 2.2 to 2.3. A sender fills its datagrams when
-  messages are waiting, so a queue stood on the echo host and never cleared, and none did on the client. The slow run
-  above has the same: 3.5 instead of 2.9 on the echo host. These are totals of a run, which cannot say whether the
-  queue was before the echo program, in it or after it.
+- **It shows in the datagrams.** At most four of these messages fit in one. Each host sent the same 10.25 million
+  messages, but in the slow start over AF_XDP the echo host put 3.5 into each datagram, where it put 2.8 to 2.9 in the
+  normal ones, and the client 2.1 instead of 2.2 to 2.3. The slow run above has the same: 3.5 instead of 2.9. So either
+  a queue stood on the echo host, or messages came to it in bursts. The next tests speak for the second.
 - **The collapse is probably a full window.** At 1M a second, 6 ms are some 6,000 messages or 2 MB, and the benchmark
   sets Aeron's window and socket buffers to 2 MB. That was not checked.
 - Again no core in use lost more than 50 ms of CPU time, and no limit of AWS's was exceeded.
 
-What makes a start slow is not known. `starts` has since been made to sample both hosts' counters each second, and
-`ec2/samples.py` shows from them where messages wait. That has not been run on EC2 yet.
+### Where the time goes, and three settings that were tried
 
-It did not come back between two containers on a Mac (M1 Pro, a virtual machine, no zero-copy): none of 20 starts over
-UDP at 1M had it, nor of 10 over AF_XDP at 500k, the rate being lower as copying does not keep up with 1M there. One
-over UDP had a p50 of 82 µs instead of 8 to 11, but its p10 was that of the others, so it was stalls, which all of them
-had, and not a whole run that is slow. So it takes the real hosts to find the cause.
+On a fourth pair of hosts, 17.3 µs by `xdperon-ping`, on the same day. `starts` now samples the counters of both hosts
+each second, and `ec2/samples.py` shows from them where messages wait. First the same 30 starts of each:
+
+| p50 at 1M | C driver, UDP | C driver, AF_XDP |
+| --- | --- | --- |
+| Usual | 26 starts, 46 to 53 µs | **26 starts, 24.9 to 25.7 µs** |
+| A step slower | 2 starts, 58.8 and 60.4 µs | 4 starts, 31.4 to 32.0 µs |
+| Slow | 2 starts, 77.8 and 78.7 µs | none |
+
+- **A start lands on a level and stays there.** The fastest message differs as well: 18 µs on the usual level over AF_XDP
+  and 21 on the next. What was normal on the third pair, 20.9 and 31.0, is that slower level, so AF_XDP can do better
+  than the 31.4 µs at the top of this page. Those are still the results of the benchmark as Adaptive run it.
+- **No messages wait in Aeron**, on any level: neither to be sent nor to be read, on either host. So the time goes
+  between the two drivers, in the kernel, the card or the network.
+- **Java is not needed for it.** Of ten runs with `aeron-ping`, which is in C, at 800k on 30 December, nine had a p50 of
+  23.8 to 24.9 µs and one 30.3.
+- Each thread had its core to itself, and the hosts have one processor and one NUMA node.
+
+Then the core that takes the card's interrupts, as the kernel's part of AF_XDP runs there and DPDK has none. It is core 1
+and was not isolated. Each setting took turns with the present ones on the same hosts:
+
+| p50 at 1M | UDP | AF_XDP |
+| --- | --- | --- |
+| As it is, 8 starts | 46.2 to 59.6, median 48.8 | 25.1 to 25.7, median 25.2 |
+| That core never sleeps (`-awake`), 8 starts | 43.0 to 55.9, median 45.4 | 25.0 to 25.5 and one 31.2, median 25.2 |
+| The same, and NAPI deferral (`-defer`), 8 starts | 48.4 to 50.7, median 49.4 | **Fails: about 300k a second instead of 1M** |
+| As it is, 5 starts | 45.8 to 60.5, median 47.6 | 25.1 to 25.7, median 25.2 |
+| Interrupts on an isolated core (`-irq`), 5 starts | 46.0 to 55.7, median 51.4 | 25.0 to 25.4, median 25.2 |
+
+- **None of them makes AF_XDP faster.** The slower level came with the core kept awake too, so light sleep is not its
+  cause. Other programs took nearly none of core 1's time, so isolating it had little to win.
+- **Do not combine NAPI deferral with xdperon on this driver.** With `napi_defer_hard_irqs` 100 and `gro_flush_timeout`
+  5000 all eight starts held only 300k a second, with a full window waiting to be sent on the client. Why was not looked
+  into; core 1 did no network work then, so it may all have been on xdperon's own core.
+- **Over UDP** keeping the core awake may save some 3 µs at the median, and deferral gave the most even starts. Eight
+  starts are too few to say that either prevents slow ones.
+- The test with `-irq` was stopped after 20 starts, so it can only show a large effect.
+
+What decides the level is not known. What is left is set anew at each start: where the buffers are in memory (4 KB pages),
+or how the card and its driver set themselves up. Another card would tell whether it is this one's.
+
+It did not come back between two containers on a Mac, without zero-copy, in 20 starts over UDP at 1M and 10 over AF_XDP
+at 500k.
 
 ### An earlier pair of hosts
 

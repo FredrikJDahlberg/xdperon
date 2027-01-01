@@ -5,6 +5,7 @@ For each run, by its p50, and for each host: how many messages went into a datag
 at each stage, as medians of the samples taken at full rate. The stages are, in the order that a message passes them:
   send     written by the application, not yet sent by the driver (also what is behind the conductor's last look)
   read     received by the driver, not yet read by the application
+Then how busy the core with the interface's interrupt was: with receiving for the kernel, and with other programs.
 A message of 288 bytes takes 320 in Aeron's log, and four of them fill a datagram."""
 import re
 import statistics
@@ -37,6 +38,10 @@ def samples_of(path):
             host.append({"time": float(line.split()[1])})
         elif line.startswith("interface "):
             host[-1]["tx"], host[-1]["rx"] = map(int, line.split()[1:])
+        elif line.startswith("interrupt "):
+            _, core, _, user, nice, system, idle, wait, hard, soft, *_ = line.split()
+            host[-1]["core"], host[-1]["other"] = int(core), int(user) + int(nice) + int(system)
+            host[-1]["network"], host[-1]["idle"] = int(hard) + int(soft), int(idle) + int(wait)
         elif match := re.match(r" *\d+: +(-?[\d,.]+) - (.*)", line):
             value = int(re.sub(r"[,.]", "", match[1]))
             name = match[2] if not re.match(r"(pub|snd|sub|rcv)-", match[2]) else re.split(r"[ :]", match[2])[0]
@@ -62,7 +67,10 @@ def measures(samples):
         rows.append((rate, rate * took / sent if sent > 0 else 0,
             (after.get("pub-pos", 0) - after["snd-pos"]) / MESSAGE,
             (after.get("rcv-hwm", 0) - after.get("sub-pos", 0)) / MESSAGE,
-            grew("Sender flow control limits, i.e. back-pressure events") / took))
+            grew("Sender flow control limits, i.e. back-pressure events") / took,
+            100 * grew("network") / max(1, grew("network") + grew("other") + grew("idle")),
+            100 * grew("other") / max(1, grew("network") + grew("other") + grew("idle")),
+            after.get("core", -1)))
     return [statistics.median(column) for column in zip(*rows)], len(rows)
 
 
@@ -72,17 +80,18 @@ def main():
     if len(runs) != len(samples):
         sys.exit(f"{len(runs)} runs, but samples of {len(samples)}")
     print("\nboth hosts at full rate, run by run, the fastest first")
-    print(f"{'rate':>8}  {'configuration':<14}{'p50':>8}  {'host':<7}{'messages/s':>11}{'a datagram':>11}"
-          f"{'to send':>9}{'to read':>9}{'limited/s':>10}{'seconds':>8}")
+    print(f"{'rate':>8}  {'configuration':<16}{'p50':>8}  {'host':<7}{'messages/s':>11}{'a datagram':>11}"
+          f"{'to send':>9}{'to read':>9}{'limited/s':>10}{'seconds':>8}{'core':>6}{'network':>9}{'other':>7}")
     for ((config, rate), p50), hosts in sorted(zip(runs, samples), key=lambda run: (run[0][0], run[0][1] or 0)):
         for host, its in hosts.items():
             found = measures(its)
-            start = f"{rate:>8}  {config:<14}{p50 or 0:>8.1f}  {host:<7}"
+            start = f"{rate:>8}  {config:<16}{p50 or 0:>8.1f}  {host:<7}"
             if found is None:
                 print(f"{start}  no samples at full rate")
                 continue
-            (each, bundled, send, read, limited), count = found
-            print(f"{start}{each:>11,.0f}{bundled:>11.2f}{send:>9.1f}{read:>9.1f}{limited:>10.1f}{count:>8}")
+            (each, bundled, send, read, limited, network, other, core), count = found
+            print(f"{start}{each:>11,.0f}{bundled:>11.2f}{send:>9.1f}{read:>9.1f}{limited:>10.1f}{count:>8}"
+                  + (f"{core:>6.0f}{network:>8.1f}%{other:>6.1f}%" if core >= 0 else ""))
 
 
 main()
