@@ -1,0 +1,143 @@
+# Adaptive's Aeron benchmark, over AF_XDP
+
+Adaptive, who make Aeron, published round trips on AWS for open-source Aeron over UDP and for Aeron Premium over DPDK:
+[Aeron on AWS: 2025 Performance Benchmark Results](https://aws.amazon.com/blogs/industries/aeron-on-aws-2025-performance-benchmark-results).
+This is their benchmark, [aeron-io/benchmarks](https://github.com/aeron-io/benchmarks), run on the same instance type over
+UDP and over AF_XDP with xdperon. Aeron Premium needs a license and was not run, so every DPDK figure here is theirs.
+
+## Results
+
+Round trips in µs, p50 / p99 / p99.9. Ours are medians of three runs of 60 s, or one run with busy polling. No message
+was lost.
+
+| | 100K a second | 1M a second |
+| --- | --- | --- |
+| Java driver, UDP | 30.0 / 58.5 / 102.7 | 56.3 / 130.1 / 170.1 |
+| C driver, UDP | 30.4 / 59.1 / 112.1 | 58.6 / 128.3 / 162.2 |
+| Java driver, UDP with busy polling, one run | 24.7 / 49.0 / 70.4 | 43.1 / 86.9 / 184.8 |
+| C driver, UDP with busy polling, one run | 23.4 / 45.2 / 61.4 | 44.3 / 90.5 / 178.0 |
+| **C driver, AF_XDP with xdperon** | **21.2 / 30.3 / 33.7** | **31.4 / 44.7 / 51.6**, and one slow run, below |
+| *Adaptive:* Java driver, UDP | 21 / 32 / 46 | 30 / 57 / 206 |
+| *Adaptive:* C driver, UDP | 22 / 43 / 60 | 35 / 84 / 413 |
+| *Adaptive:* Aeron Premium, DPDK | 24 / 29 / 31 | 30 / 39 / 43 |
+
+- **With busy polling, the C driver over UDP comes within 7 % of Adaptive's at 100K.** So the hosts and the setup are
+  probably close to theirs there, and they may have had busy polling on. At 1M it is 27 % slower at p50 and 8 % at p99.
+  The Java driver stays further behind.
+- **AF_XDP gains most at the high percentiles.** Against UDP with busy polling, p50 is 9 % lower at 100K and 29 % at 1M,
+  p99 33 % and 51 %, and p99.9 45 % and 71 %.
+- **AF_XDP against their DPDK:** at 100K 12 % faster at p50, 4 % slower at p99 and 9 % at p99.9. At 1M, by the medians,
+  5 %, 15 % and 20 % slower. See below for how little a few µs say.
+
+The ranges of the three runs:
+
+| | p50 | p99 | p99.9 |
+| --- | --- | --- | --- |
+| 100K, Java, UDP | 30.0–30.8 | 57.6–64.0 | 100.4–119.1 |
+| 100K, C, UDP | 30.3–33.3 | 58.9–62.0 | 103.7–114.8 |
+| 100K, AF_XDP | 20.8–22.6 | 29.4–30.3 | 33.6–34.9 |
+| 1M, Java, UDP | 56.3–57.1 | 129.2–130.4 | 164.5–174.3 |
+| 1M, C, UDP | 58.4–96.4 | 126.2–165.9 | 157.2–203.1 |
+| 1M, AF_XDP | 31.0–**88.2** | 44.4–**122.2** | 51.0–**136.2** |
+
+### One slow run in three at 1M
+
+The last AF_XDP run at 1M had 88.2 / 122.2 / 136.2 µs, where the other two had 31.0 to 31.4 at p50. One of the three
+over UDP with the C driver was slow as well, with 96.4 at p50. The cause is not known.
+
+- Its threads were on the right cores, and xdperon dropped nothing. The side whose counters are kept sent 17.0 million
+  datagrams instead of 21.0 million, and received 28.2 million instead of 25.4 million. So the messages were bundled
+  otherwise, perhaps because a thread had fallen behind and kept sending in larger batches. That is a guess.
+- It was not stolen CPU time: the four cores in use lost 20 ms at most in the 36 minutes since the start. AWS's limits
+  on bandwidth and packets were never exceeded, the card dropped nothing that was for AF_XDP, and the kernel logged no
+  errors.
+- Earlier tests could not have shown it. Aeron over AF_XDP had no slow run in 30 at 800k a second, but with 100-byte
+  messages, and its runs at 1M and more were mostly of 3 s.
+
+Three runs cannot tell how often it happens. That takes some ten runs at 1M, with latency and packets by the second.
+
+### An earlier pair of hosts
+
+These hosts are the second pair. The first was given back, as `xdperon-ping` took 30.0 µs between them instead of 17.0.
+It had one run of 5 s of each, with isolated cores and the same settings:
+
+| | 100K a second | 1M a second |
+| --- | --- | --- |
+| Java driver, UDP | 40.6 / 89.0 / 128.1 | 58.7 / 166.0 / 213.6 |
+| C driver, UDP | 40.5 / 77.6 / 130.3 | 59.6 / 154.1 / 197.0 |
+| C driver, AF_XDP with xdperon | 32.7 / 42.1 / 47.4 | 37.4 / 51.4 / 58.6 |
+
+So the results above are those of a well-placed pair, and another launch may give 10 µs more.
+
+## What was run
+
+| | |
+| --- | --- |
+| Hosts | Two c6in.16xlarge in a cluster placement group, eu-north-1a, 1 January 2027 |
+| Processor | Intel Xeon Platinum 8375C, 32 cores, hyperthreading off |
+| System | Ubuntu 22.04, kernel 6.8.0-1076-aws |
+| Cores | 5 to 8 isolated (`isolcpus=managed_irq,domain` and `rcu_nocbs`): sender 5, receiver 6, conductor 7, client or echo 8 |
+| Network | Amazon's `ena` driver 3.0.0 with zero-copy, MTU 1500, one queue, no interrupt delay (`rx-usecs` and `tx-usecs` 0) |
+| Kernel settings | `rmem_max` and `wmem_max` 16 MB, `vm.swappiness` 0, irqbalance off |
+| Aeron | C driver 1.54.4; Java driver and clients 1.54.0, which the benchmark brings; Java 17 |
+| Benchmark | Commit `53577e1`, its `remote-echo-benchmarks` unmodified, with its own driver settings |
+| Load | 288-byte messages, one at a time, 100K and 1M a second, Aeron MTU 1408 |
+| Runs | 30 s of warm-up and 60 s measured, the benchmark's defaults; three of each, taking turns |
+
+The configurations:
+
+- `harness-java` and `harness-udp`: Aeron's Java and C drivers over UDP, as Adaptive's script starts them.
+- `harness-xdp`: the C driver with xdperon. `ec2/harness-aeronmd` takes the place of `aeronmd`, and loads the transport.
+- `harness-java-read` and `harness-udp-read`: the two over UDP again, with `net.core.busy_read=50`, one run
+  of each, after the others.
+
+The percentiles are the first steps of the benchmark's histogram at or above them: 99.06 for p99 and 99.902 for p99.9.
+`ec2/session.sh harness` runs all this.
+
+## How it differs from Adaptive's
+
+Their post leaves much out, and refers to a guide that one has to ask for, which was not used here. So some of these are
+differences, and others are only unknown.
+
+| | Adaptive | Here | What it may do |
+| --- | --- | --- | --- |
+| Kernel network settings | "Networking buffers" and "TCP settings", not listed | Buffers only | **Perhaps the most, for UDP.** Amazon's [guide to the driver](https://github.com/amzn/amzn-drivers/blob/master/kernel/linux/ena/ENA_Linux_Best_Practices.rst) advises busy polling for low latency. Whether they had it on is not known. Here it took 7 µs off p50 at 100K and 14 µs at 1M, for the C driver |
+| Distance between the hosts | Not stated, nor any ping | 17.0 µs by `xdperon-ping` | Some 10 µs at 100K, as the earlier pair shows |
+| Message size | Not stated; 288 bytes in their older tests | 288 bytes | Little at 100K, more at 1M |
+| Run length and number | Not stated | The script's default length, three runs | The highest percentiles |
+| Aeron's version | Not stated; the benchmark used 1.48.6 to 1.50.0 from October 2025 to January 2026 | 1.54 | Not known |
+| The benchmark's version | Not stated | December 2026 | In November 2026 its warm-up was changed so that the sending loop is compiled before it measures. That may lower the highest percentiles here |
+| Network driver | Not stated | 3.0.0, of December 2026 | Not known. The kernel's own has no zero-copy |
+| Queues, interrupt delay | Not stated | One queue, no delay | Several µs for UDP, either way |
+| Isolated cores | Yes; which ones and how is not stated | Yes | The highest percentiles |
+| Deep sleep of idle cores | Not stated | Left on | Nothing measurable: turned off on the first pair, UDP and AF_XDP stayed as they were |
+| Threads of the driver | Two for the network | Two over UDP, one over AF_XDP | xdperon wants the sender and receiver on one |
+| Region | Not stated | eu-north-1 | Not known |
+
+**What can be compared:** UDP and AF_XDP here, as they took turns on the same hosts. Against Adaptive's DPDK, a
+difference of a few µs says nothing, as the distance between the hosts alone can make that.
+
+## How old theirs is
+
+- The post is of **12 February 2026**. A drawing in it was uploaded on 31 January, and its title says 2025.
+- So the tests were run before February 2026, **at least 11 months** before these, and probably late in 2025. The post
+  does not give their date. In the benchmark's history, a commit of 18 October 2025 is called "Latest benchmarks using
+  Aeron 1.48.6", which may be them.
+- The post before it, with much slower results, is of November 2023 and used c5n.9xlarge and c6i.32xlarge.
+
+## Whether the instances have changed since
+
+**The type is the same.** AWS brought out c6in in November 2022, with third-generation Intel Xeon processors and its
+Nitro v4 network cards, and still describes it so.
+
+**Whether AWS has changed what is beneath it is not known.** AWS can update the cards' firmware, the hypervisor and the
+network without saying so, and an instance does not show their versions. No announcement of a change to c6in's latency
+was found. What was found:
+
+- Since May 2025 the queues of a network card can be [shared out between its
+  interfaces](https://aws.amazon.com/about-aws/whats-new/2025/05/aws-ec2-instances-ena-queue-allocation-network-interfaces).
+  That was before their tests, and is not used here.
+- The latest gains in latency that AWS has announced are of EFA, another kind of interface, on other instances.
+
+Running their UDP setup again is the nearest to a check. At 100K the C driver came within 7 % of theirs, with busy
+polling, so there is no sign of a large change. It cannot rule one out, as the settings above may differ.
