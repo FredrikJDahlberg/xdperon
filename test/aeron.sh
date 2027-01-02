@@ -1009,7 +1009,7 @@ vlan_on_bond() {
     wait "${checker}" || fail "vlan: the stream"
     kill -INT "${sender}"
     wait "${sender}" || fail "vlan: the stream's sender"
-    kill -INT "${CAPTURING}"
+    kill -INT "${CAPTURING}" 2>/dev/null || true # a fast stream fills its file before
     wait "${CAPTURING}" || fail "vlan: the capture's exit: $?"
     tcpdump -nn -e -r "${OUT}/frames" 2>/dev/null >"${OUT}/shown"
     rm "${OUT}/frames"

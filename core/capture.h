@@ -30,7 +30,7 @@ struct capture_control
     char names[CAPTURE_MOST_INTERFACES][CAPTURE_NAME_LENGTH];
     uint64_t reader_ms __attribute__((aligned(128))); // the reader's latest beat, or 0 when it is gone
     uint64_t head;                                    // the reader is done with the bytes before it
-    uint64_t writer_ms __attribute__((aligned(128))); // when the writer last looked for a reader
+    uint64_t writer_ms __attribute__((aligned(128))); // when the writer last looked for a reader, or began
     uint64_t writing;                                 // whether it found one
     uint64_t left_out;                                // frames, since the file was made
     uint64_t tail __attribute__((aligned(128)));      // the writer's: bytes written since the file was made

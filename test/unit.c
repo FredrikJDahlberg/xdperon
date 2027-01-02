@@ -234,7 +234,7 @@ static void frames_are_captured_while_there_is_a_reader(void)
     const int file = open(path, O_RDWR);
     struct capture_control* control = mmap(NULL, sizeof(*control), PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
     const uint8_t* ring = capture_map_ring(file);
-    CHECK(control != MAP_FAILED && ring && control->magic == CAPTURE_MAGIC);
+    CHECK(control != MAP_FAILED && ring && control->magic == CAPTURE_MAGIC && control->writer_ms);
 
     capture_look(capture, 10000);
     CHECK(!capture_is_on(capture));

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 struct capture
@@ -77,6 +78,10 @@ struct capture* capture_open(const char* path, const char* const* interfaces, in
     {
         snprintf(self->control->names[i], CAPTURE_NAME_LENGTH, "%s", interfaces[i]);
     }
+    // A reader that comes before the first look must not think that nobody writes.
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    self->control->writer_ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
     __atomic_store_n(&self->control->magic, CAPTURE_MAGIC, __ATOMIC_RELEASE);
     return self;
 }
