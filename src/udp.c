@@ -17,9 +17,8 @@ enum
     SOCKET_BUFFER = 2 * 1024 * 1024
 };
 
-struct udp_transport
+struct udp
 {
-    struct transport base;
     int fd;
     struct packet_address local;
     struct mmsghdr messages[BATCH];
@@ -28,9 +27,8 @@ struct udp_transport
     uint8_t buffers[BATCH][2048];
 };
 
-static void udp_poll(struct transport* base, transport_handler handler, void* context)
+void udp_poll(struct udp* self, transport_handler handler, void* context)
 {
-    struct udp_transport* self = (struct udp_transport*)base;
     for (int i = 0; i < BATCH; ++i)
     {
         self->messages[i].msg_hdr.msg_namelen = sizeof(self->senders[i]);
@@ -48,9 +46,8 @@ static void udp_poll(struct transport* base, transport_handler handler, void* co
     }
 }
 
-static bool udp_send(struct transport* base, const struct packet_address* to, const uint8_t* payload, size_t length)
+bool udp_send(struct udp* self, const struct packet_address* to, const uint8_t* payload, size_t length)
 {
-    struct udp_transport* self = (struct udp_transport*)base;
     const struct sockaddr_in address = { .sin_family = AF_INET, .sin_addr.s_addr = to->ip, .sin_port = to->port };
     if (sendto(self->fd, payload, length, MSG_DONTWAIT, (const struct sockaddr*)&address, sizeof(address)) >= 0)
     {
@@ -63,25 +60,19 @@ static bool udp_send(struct transport* base, const struct packet_address* to, co
     return false;
 }
 
-static void udp_report(struct transport* base)
+void udp_close(struct udp* self)
 {
-    (void)base;
+    close(self->fd);
+    free(self);
 }
 
-static void udp_close(struct transport* base)
+struct udp* udp_open(const struct transport_options* options)
 {
-    close(((struct udp_transport*)base)->fd);
-    free(base);
-}
-
-struct transport* udp_open(const struct transport_options* options)
-{
-    struct udp_transport* self = calloc(1, sizeof(*self));
+    struct udp* self = calloc(1, sizeof(*self));
     if (!self)
     {
         fail("out of memory");
     }
-    self->base = (struct transport){ udp_poll, udp_send, udp_report, udp_close };
     self->local.ip = options->local_ip;
     self->local.port = options->local_port;
     for (int i = 0; i < BATCH; ++i)
@@ -116,5 +107,5 @@ struct transport* udp_open(const struct transport_options* options)
     {
         fail("SO_BUSY_POLL: %s", strerror(errno));
     }
-    return &self->base;
+    return self;
 }

@@ -167,8 +167,8 @@ sudo build/datagrams ens5 40201 10.0.0.12 40200 "a text"   # on the other host
 - **The caller finds MAC addresses**, with `resolve_mac` or by learning them from what arrives, as `core/peers.h` does.
 - **A payload that does not fit the interface's MTU is refused.** `xsk_max_payload` gives the most, from the MTU at the
   time of opening, 3,798 bytes at the most. A smaller MTU further on is for the caller to know.
-- **The library prints nothing** but in `report`. `xsk_error` says why something failed, and `xsk_description` what was
-  opened. libbpf's own messages go where the program sends them.
+- **The library prints nothing** but in `xsk_report`. `xsk_error` says why something failed, and `xsk_description` what
+  was opened. libbpf's own messages go where the program sends them.
 - **It does not reserve ports.** The kernel may give the same one to another program.
 
 ## With Aeron
@@ -214,9 +214,15 @@ The driver's counters, which `AeronStat` shows while it runs, include xdperon's 
 | packets dropped by the interface, of any traffic | The same with zero-copy, where the network card drops them; other traffic's count too |
 | datagrams dropped, for a channel just closed | Harmless |
 | times that no send buffer was free | The network card does not keep up |
+| AF_XDP is lost 0, down 1, copying 2, zero-copy 3 | **The one to watch.** At 0 the kernel carries everything, as when the interface was replaced: see below; at 1 the interface is down |
+| times that the kernel refused to send for AF_XDP | Grows when AF_XDP is lost |
 
 The network thread writes them. The sent and received ones are exact at any moment; the others may be a second old. That
 second's update costs the thread a few microseconds.
+
+When AF_XDP is lost or its interface goes down, Aeron's error log says so too, which `ErrorStat` shows, and its count of
+errors goes up. A client finds the state by the type 7880 and the registration id 11, `XDPERON_STATE_ID` in
+`aeron/xdperon_counters.h`.
 
 - **Every channel also has its UDP socket.** It reserves the port, and carries what AF_XDP does not: other interfaces,
   loopback, multicast, IPv6, datagrams larger than the MTU or than 3,400 bytes, and channels that ask for media
@@ -224,6 +230,10 @@ second's update costs the thread a few microseconds.
 - **Peers' MAC addresses are learned from what they send.** The first datagrams to a peer go through the kernel, which
   resolves the address, and so do those to a peer not heard for two seconds. This also covers gateways and a peer that
   moves to another host.
+- **The network must be trusted.** Whatever arrives at an open port is believed about its sender, so one datagram with a
+  forged source address sends that peer's traffic to another MAC address, until the peer is next heard or for two
+  seconds. Static ARP entries do not prevent it, as AF_XDP does not use them. Keep the ports out of reach of hosts that
+  you do not trust.
 - **A smaller MTU on the way is respected.** Once a router says that a datagram was too long, the kernel splits such to
   that peer from then on, as over UDP, and AF_XDP still carries the shorter ones. The driver looks at the route once a
   second for each peer, so those sent before it does are lost, and Aeron sends them again. That happens anew when the
@@ -237,11 +247,17 @@ second's update costs the thread a few microseconds.
 - **A channel's socket is looked at every few milliseconds**, as each look is a system call, and on every pass while it
   has something to give. So the first datagram that comes that way may wait: one from this host to its own address, or
   one that arrives on another queue than `XDPERON_QUEUE`.
+- **AF_XDP comes back by itself** when its interface was taken away and another of the same name came, or when the XDP
+  program was taken off. Until then the kernel carries everything. The driver notices within a second and tries once the
+  interface is up with the address that it had. If that fails, the reason is in Aeron's error log, and the driver tries
+  again after 1 s, 2 s and so on up to 64 s, as each attempt can interrupt the interface. An interface that returns with
+  another name or address needs a restart of the driver.
 - **Damaged datagrams are dropped**, by their IP and UDP checksums, as the kernel would. A counter shows how many.
   A kernel that sends over a virtual link, such as veth, may leave the checksum unfinished, and then all of its
   datagrams are dropped: turn that off at the sender with `ethtool -K <interface> tx off`.
-- `AERON_SOCKET_SO_RCVBUF` still limits the receiver window, though AF_XDP does not use that buffer. The socket options
-  for the type of service have no effect on what AF_XDP sends.
+- `AERON_SOCKET_SO_RCVBUF` still limits the receiver window, though AF_XDP does not use that buffer.
+- **The type of service is sent as Aeron has it**, from `AERON_SOCKET_TOS` or a channel's `so-tos`, so a network can give
+  Aeron's datagrams priority by their DSCP. The value is that of the whole byte: 184 for expedited forwarding.
 
 ### Which channels are left to the kernel
 

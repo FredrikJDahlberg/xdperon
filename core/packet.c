@@ -54,7 +54,7 @@ uint16_t packet_udp_checksum(const uint8_t* ip_header, size_t udp_length)
 }
 
 size_t packet_write_headers(uint8_t* frame, const struct packet_address* from, const struct packet_address* to,
-                            size_t payload_length)
+                            uint8_t type_of_service, size_t payload_length)
 {
     memcpy(frame, to->mac, PACKET_MAC_LENGTH);
     memcpy(frame + PACKET_MAC_LENGTH, from->mac, PACKET_MAC_LENGTH);
@@ -63,6 +63,7 @@ size_t packet_write_headers(uint8_t* frame, const struct packet_address* from, c
     uint8_t* ip = frame + ETHERNET_LENGTH;
     memset(ip, 0, IP_LENGTH);
     ip[0] = 0x45;
+    ip[1] = type_of_service;
     put16(ip + 2, (uint16_t)(IP_LENGTH + UDP_LENGTH + payload_length));
     put16(ip + 6, 0x4000); // don't fragment
     ip[8] = 64;

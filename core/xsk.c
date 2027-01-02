@@ -85,15 +85,16 @@ struct queue
     struct xsk_socket* socket;
 };
 
-struct xsk_transport
+struct transport
 {
-    struct transport base;
     struct bpf_object* program;
     int endpoints;
     int strays;
     uint64_t* per_cpu; // room to read a map's value for each CPU
     int cpus;
     int link;
+    int flags; // the interface's, an open file, or -1
+    bool zero_copy; // on all queues
     bool busy_poll;
     struct queue queues[XSK_MAX_QUEUES];
     uint32_t queue_count;
@@ -108,7 +109,8 @@ struct xsk_transport
     uint64_t wake_failures;
     int wake_error;        // the last one
     int drops[DROP_FILES]; // open files, or -1
-    uint64_t drops_before; // when the transport was opened
+    uint64_t drop_counts[DROP_FILES]; // last read: they cannot be when the interface is gone
+    uint64_t drops_before;            // when the transport was opened
 };
 
 __attribute__((format(printf, 1, 2))) static bool failed(const char* format, ...)
@@ -126,7 +128,7 @@ const char* xsk_error(void)
 }
 
 // Takes back all that there is: less, and many streams would run out of buffers that the card is done with.
-static void reclaim_sent(struct xsk_transport* self)
+static void reclaim_sent(struct transport* self)
 {
     struct xsk_ring_cons* completion = &self->queues[0].completion;
     uint32_t index;
@@ -138,7 +140,7 @@ static void reclaim_sent(struct xsk_transport* self)
     xsk_ring_cons__release(completion, sent);
 }
 
-static void wake_transmit(struct xsk_transport* self)
+static void wake_transmit(struct transport* self)
 {
     if (self->busy_poll || xsk_ring_prod__needs_wakeup(&self->tx))
     {
@@ -151,7 +153,7 @@ static void wake_transmit(struct xsk_transport* self)
     }
 }
 
-static void receive(struct xsk_transport* self, struct queue* queue, transport_handler handler, void* context)
+static void receive(struct transport* self, struct queue* queue, transport_handler handler, void* context)
 {
     if (self->busy_poll || xsk_ring_prod__needs_wakeup(&queue->fill))
     {
@@ -204,9 +206,8 @@ static void receive(struct xsk_transport* self, struct queue* queue, transport_h
     xsk_ring_prod__submit(&queue->fill, received);
 }
 
-static void xsk_poll(struct transport* base, transport_handler handler, void* context)
+void xsk_poll(struct transport* self, transport_handler handler, void* context)
 {
-    struct xsk_transport* self = (struct xsk_transport*)base;
     reclaim_sent(self);
     // A sent frame still in the TX ring in copy mode, where the kernel sends at most a batch for each call.
     if (self->free_count < TX_FRAMES)
@@ -219,9 +220,8 @@ static void xsk_poll(struct transport* base, transport_handler handler, void* co
     }
 }
 
-bool xsk_has_room(struct transport* base, uint32_t count)
+bool xsk_has_room(struct transport* self, uint32_t count)
 {
-    struct xsk_transport* self = (struct xsk_transport*)base;
     if (self->free_count < count)
     {
         reclaim_sent(self);
@@ -235,11 +235,10 @@ bool xsk_has_room(struct transport* base, uint32_t count)
     return true;
 }
 
-bool xsk_queue(struct transport* base, uint16_t from_port, const struct packet_address* to, const uint8_t* payload,
-               size_t length)
+bool xsk_queue(struct transport* self, uint16_t from_port, uint8_t type_of_service, const struct packet_address* to,
+               const uint8_t* payload, size_t length)
 {
-    struct xsk_transport* self = (struct xsk_transport*)base;
-    if (length > self->max_payload || !xsk_has_room(base, 1))
+    if (length > self->max_payload || !xsk_has_room(self, 1))
     {
         return false;
     }
@@ -255,44 +254,43 @@ bool xsk_queue(struct transport* base, uint16_t from_port, const struct packet_a
     uint8_t* frame = xsk_umem__get_data(self->queues[0].memory, address);
     memcpy(frame + PACKET_HEADER_LENGTH, payload, length);
     struct xdp_desc* descriptor = xsk_ring_prod__tx_desc(&self->tx, index);
-    *descriptor = (struct xdp_desc){ .addr = address, .len = (uint32_t)packet_write_headers(frame, &from, to, length) };
+    const size_t frame_length = packet_write_headers(frame, &from, to, type_of_service, length);
+    *descriptor = (struct xdp_desc){ .addr = address, .len = (uint32_t)frame_length };
     xsk_ring_prod__submit(&self->tx, 1);
     return true;
 }
 
-void xsk_flush(struct transport* base)
+void xsk_flush(struct transport* self)
 {
-    wake_transmit((struct xsk_transport*)base);
+    wake_transmit(self);
 }
 
-static bool xsk_send(struct transport* base, const struct packet_address* to, const uint8_t* payload, size_t length)
+bool xsk_send(struct transport* self, const struct packet_address* to, const uint8_t* payload, size_t length)
 {
-    if (!xsk_queue(base, ((struct xsk_transport*)base)->local.port, to, payload, length))
+    if (!xsk_queue(self, self->local.port, 0, to, payload, length))
     {
         return false;
     }
-    xsk_flush(base);
+    xsk_flush(self);
     return true;
 }
 
-bool xsk_add_port(struct transport* base, uint16_t port)
+bool xsk_add_port(struct transport* self, uint16_t port)
 {
-    const struct xsk_transport* self = (struct xsk_transport*)base;
     const struct endpoint endpoint = { .ip = self->local.ip, .port = port };
     const uint8_t present = 1;
     return bpf_map_update_elem(self->endpoints, &endpoint, &present, BPF_ANY) == 0 ||
            failed("cannot register the port: %s", strerror(errno));
 }
 
-void xsk_remove_port(struct transport* base, uint16_t port)
+void xsk_remove_port(struct transport* self, uint16_t port)
 {
-    const struct xsk_transport* self = (struct xsk_transport*)base;
     const struct endpoint endpoint = { .ip = self->local.ip, .port = port };
     bpf_map_delete_elem(self->endpoints, &endpoint);
 }
 
 // The kernel's values of a per-CPU map entry, added up.
-static bool read_sum(const struct xsk_transport* self, int map, uint32_t key, uint64_t* total)
+static bool read_sum(const struct transport* self, int map, uint32_t key, uint64_t* total)
 {
     *total = 0;
     if (bpf_map_lookup_elem(map, &key, self->per_cpu) != 0)
@@ -307,7 +305,7 @@ static bool read_sum(const struct xsk_transport* self, int map, uint32_t key, ui
 }
 
 // The kernel's counts of all the sockets, added up.
-static struct xdp_statistics read_statistics(const struct xsk_transport* self)
+static struct xdp_statistics read_statistics(const struct transport* self)
 {
     struct xdp_statistics total = { 0 };
     for (uint32_t i = 0; i < self->queue_count; ++i)
@@ -324,7 +322,7 @@ static struct xdp_statistics read_statistics(const struct xsk_transport* self)
 }
 
 // Read from files, as asking over netlink would wait for whoever is changing a network setting.
-static uint64_t read_interface_drops(const struct xsk_transport* self)
+static uint64_t read_interface_drops(struct transport* self)
 {
     uint64_t total = 0;
     for (int i = 0; i < DROP_FILES; ++i)
@@ -334,13 +332,37 @@ static uint64_t read_interface_drops(const struct xsk_transport* self)
         if (length > 0)
         {
             text[length] = '\0';
-            total += strtoull(text, NULL, 10);
+            self->drop_counts[i] = strtoull(text, NULL, 10);
         }
+        total += self->drop_counts[i];
     }
     return total;
 }
 
-static void open_interface_drops(struct xsk_transport* self, const char* interface)
+// The kernel detaches the link when the interface goes, and it stays so if one of the same name comes. A question that
+// fails is no sign of trouble.
+static enum xsk_state read_state(const struct transport* self)
+{
+    struct bpf_link_info link = { 0 };
+    uint32_t length = sizeof(link);
+    if (bpf_obj_get_info_by_fd(self->link, &link, &length) == 0 && link.xdp.ifindex == 0)
+    {
+        return XSK_LOST;
+    }
+    char text[32];
+    const ssize_t read = self->flags < 0 ? -1 : pread(self->flags, text, sizeof(text) - 1, 0);
+    if (read > 0)
+    {
+        text[read] = '\0';
+        if (!(strtoul(text, NULL, 16) & IFF_UP))
+        {
+            return XSK_DOWN;
+        }
+    }
+    return self->zero_copy ? XSK_ZERO_COPY : XSK_COPYING;
+}
+
+static void open_interface_files(struct transport* self, const char* interface)
 {
     for (int i = 0; i < DROP_FILES; ++i)
     {
@@ -349,9 +371,12 @@ static void open_interface_drops(struct xsk_transport* self, const char* interfa
         self->drops[i] = open(path, O_RDONLY | O_CLOEXEC);
     }
     self->drops_before = read_interface_drops(self);
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/class/net/%s/flags", interface);
+    self->flags = open(path, O_RDONLY | O_CLOEXEC);
 }
 
-static bool has_queue(const struct xsk_transport* self, uint32_t id)
+static bool has_queue(const struct transport* self, uint32_t id)
 {
     for (uint32_t i = 0; i < self->queue_count; ++i)
     {
@@ -363,20 +388,20 @@ static bool has_queue(const struct xsk_transport* self, uint32_t id)
     return false;
 }
 
-void xsk_count(struct transport* base, struct xsk_counts* counts)
+void xsk_count(struct transport* self, struct xsk_counts* counts)
 {
-    const struct xsk_transport* self = (struct xsk_transport*)base;
     const struct xdp_statistics statistics = read_statistics(self);
-    *counts = (struct xsk_counts){ .damaged = self->damaged,
+    *counts = (struct xsk_counts){ .state = read_state(self),
+                                   .wake_failures = self->wake_failures,
+                                   .damaged = self->damaged,
                                    .full = self->full,
                                    .dropped = statistics.rx_dropped + statistics.rx_ring_full,
                                    .interface_dropped = read_interface_drops(self) - self->drops_before };
     read_sum(self, self->strays, 0, &counts->strays);
 }
 
-static void xsk_report(struct transport* base)
+void xsk_report(struct transport* self)
 {
-    struct xsk_transport* self = (struct xsk_transport*)base;
     const struct xdp_statistics statistics = read_statistics(self);
     printf("xsk: rx dropped %llu, rx ring full %llu, fill ring empty %llu, tx invalid %llu\n",
            (unsigned long long)statistics.rx_dropped, (unsigned long long)statistics.rx_ring_full,
@@ -406,19 +431,18 @@ static void xsk_report(struct transport* base)
     }
 }
 
-const char* xsk_description(const struct transport* base)
+const char* xsk_description(const struct transport* self)
 {
-    return ((const struct xsk_transport*)base)->description;
+    return self->description;
 }
 
-size_t xsk_max_payload(const struct transport* base)
+size_t xsk_max_payload(const struct transport* self)
 {
-    return ((const struct xsk_transport*)base)->max_payload;
+    return self->max_payload;
 }
 
-static void xsk_close(struct transport* base)
+void xsk_close(struct transport* self)
 {
-    struct xsk_transport* self = (struct xsk_transport*)base;
     if (self->link >= 0)
     {
         close(self->link); // detaches the program
@@ -443,6 +467,10 @@ static void xsk_close(struct transport* base)
             close(self->drops[i]);
         }
     }
+    if (self->flags >= 0)
+    {
+        close(self->flags);
+    }
     bpf_object__close(self->program);
     free(self->per_cpu);
     free(self);
@@ -450,7 +478,7 @@ static void xsk_close(struct transport* base)
 
 // Attaches through a link, which the kernel removes with the process however it ends. An XDP program already on the
 // interface is left alone and makes this fail.
-static bool attach_program(struct xsk_transport* self, const struct transport_options* options, int interface,
+static bool attach_program(struct transport* self, const struct transport_options* options, int interface,
                            size_t mtu)
 {
     self->program = bpf_object__open_mem(xdp_object, (size_t)(xdp_object_end - xdp_object), NULL);
@@ -466,7 +494,7 @@ static bool attach_program(struct xsk_transport* self, const struct transport_op
     {
         return failed("cannot count the CPUs, or out of memory");
     }
-    if (options->local_port && !xsk_add_port(&self->base, options->local_port))
+    if (options->local_port && !xsk_add_port(self, options->local_port))
     {
         return false;
     }
@@ -504,7 +532,7 @@ static bool enable_busy_poll(int fd, int microseconds)
 _Static_assert(RING_SIZE >= TX_FRAMES, "the TX ring has a place for each send buffer");
 
 // Registers the UMEM, stocks the fill ring and binds the socket. Returns a negative errno, with nothing left open.
-static int bind_queue(struct xsk_transport* self, struct queue* queue, const struct transport_options* options)
+static int bind_queue(struct transport* self, struct queue* queue, const struct transport_options* options)
 {
     const struct xsk_umem_config umem_config = {
         .fill_size = FILL_RING_SIZE, .comp_size = RING_SIZE, .frame_size = FRAME_SIZE, .frame_headroom = 0
@@ -556,7 +584,7 @@ static int bind_queue(struct xsk_transport* self, struct queue* queue, const str
     return error;
 }
 
-static bool open_queue(struct xsk_transport* self, struct queue* queue, const struct transport_options* options)
+static bool open_queue(struct transport* self, struct queue* queue, const struct transport_options* options)
 {
     queue->size = (size_t)(RX_FRAMES + (queue == &self->queues[0] ? TX_FRAMES : 0)) * FRAME_SIZE;
     queue->memory =
@@ -628,7 +656,7 @@ static bool read_interface(const char* interface, uint8_t* mac, size_t* mtu, uin
     return true;
 }
 
-static bool open_sockets(struct xsk_transport* self, const struct transport_options* options)
+static bool open_sockets(struct transport* self, const struct transport_options* options)
 {
     self->local.ip = options->local_ip;
     self->local.port = options->local_port;
@@ -674,7 +702,8 @@ static bool open_sockets(struct xsk_transport* self, const struct transport_opti
         self->free_frames[self->free_count++] = (uint64_t)(RX_FRAMES + i) * FRAME_SIZE;
     }
     self->busy_poll = options->busy_poll_us != 0;
-    open_interface_drops(self, options->interface);
+    self->zero_copy = zero_copy;
+    open_interface_files(self, options->interface);
 
     char last[16] = "";
     if (queues > 1)
@@ -693,22 +722,22 @@ struct transport* xsk_open(const struct transport_options* options)
         failed("generic XDP always copies: it cannot be used with zero-copy required");
         return NULL;
     }
-    struct xsk_transport* self = calloc(1, sizeof(*self));
+    struct transport* self = calloc(1, sizeof(*self));
     if (!self)
     {
         failed("out of memory");
         return NULL;
     }
-    self->base = (struct transport){ xsk_poll, xsk_send, xsk_report, xsk_close };
     self->link = -1;
+    self->flags = -1;
     for (int i = 0; i < DROP_FILES; ++i)
     {
         self->drops[i] = -1;
     }
     if (!open_sockets(self, options))
     {
-        xsk_close(&self->base);
+        xsk_close(self);
         return NULL;
     }
-    return &self->base;
+    return self;
 }

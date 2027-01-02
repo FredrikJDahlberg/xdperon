@@ -14,6 +14,8 @@
 #   counters  what AeronStat shows of the transport while the drivers run
 #   queues    every byte compared, while the datagrams arrive on two queues at random
 #   paths     a router with a smaller MTU on the way, and datagrams too long for AF_XDP
+#   health    an interface that goes down, comes back, and is replaced while the driver runs
+#   service   the type of service, as a driver's setting and as a channel's
 #   unbound   round trips from sockets bound to no address, and what they cost in system calls
 set -euo pipefail
 
@@ -542,6 +544,157 @@ set_mtu() {
     ip -n "${NETWORK}" link set bridge mtu "$1"
 }
 
+# count_marked <port at the bridge> <UDP port> <type of service>: counts what leaves there for the UDP port, with that
+# type of service and with others
+count_marked() {
+    local match=(u32 match ip protocol 17 0xff match ip dport "$2" 0xffff)
+    ip netns exec "${NETWORK}" tc qdisc add dev "$1" clsact || fail "clsact"
+    ip netns exec "${NETWORK}" tc filter add dev "$1" egress protocol ip prio 1 "${match[@]}" \
+        match ip dsfield "$3" 0xff action ok || fail "service: filter"
+    ip netns exec "${NETWORK}" tc filter add dev "$1" egress protocol ip prio 2 "${match[@]}" action ok ||
+        fail "service: filter"
+}
+all_marked() { # <port at the bridge>
+    local with without
+    with="$(ip netns exec "${NETWORK}" tc -s filter show dev "$1" egress prio 1 |
+        sed -n 's/.* bytes \([0-9]*\) pkt.*/\1/p')"
+    without="$(ip netns exec "${NETWORK}" tc -s filter show dev "$1" egress prio 2 |
+        sed -n 's/.* bytes \([0-9]*\) pkt.*/\1/p')"
+    ((${with:-0} >= 2000 && ${without:--1} == 0)) || fail "service: $1 passed ${with} marked and ${without} not"
+    ip netns exec "${NETWORK}" tc qdisc del dev "$1" clsact
+}
+service() {
+    local PING_CHANNEL="${PING_CHANNEL}|so-tos=184"
+    count_marked to-b 20123 184
+    count_marked to-a 20124 72
+    ping_pong "type of service" xdp xdp 2000 100 AERON_SOCKET_TOS=72
+    all_marked to-b
+    all_marked to-a
+}
+
+STATE="AF_XDP is lost 0, down 1, copying 2, zero-copy 3"
+# has_state <value>: driver b's, within the second or so that it takes to notice
+has_state() {
+    local value
+    for _ in $(seq 40); do
+        value="$(shown b "${STATE}")"
+        [[ "${value}" != "$1" ]] || return 0
+        sleep 0.1
+    done
+    fail "health: state ${value:-not shown}, not $1"
+}
+DOWN="the interface of AF_XDP is down"
+LOST="AF_XDP is lost, as" # the counter's label, in the same file, begins like it
+logged() { # <message>
+    grep -qa "xdperon: $1" "/dev/shm/${ID}/b/cnc.dat"
+}
+health() {
+    rm -f "${OUT}"/*
+    start_driver a xdp
+    start_driver b xdp
+    has_state 2 # a virtual link has no zero-copy
+    ! logged "${DOWN}" && ! logged "${LOST}" || fail "health: an error before there is any"
+    ip -n "${B}" link set veth-b down
+    has_state 1
+    logged "${DOWN}" || fail "health: down, and not logged"
+    ip -n "${B}" link set veth-b up
+    has_state 2
+    round_trips "health, up again" 100
+    at_least b 1000 "datagrams received by AF_XDP"
+    ! logged "${LOST}" || fail "health: lost too early"
+
+    # Another of the same name, as when a cloud's host takes its network card away and gives it back.
+    ip -n "${B}" link del veth-b
+    has_state 0
+    logged "${LOST}" || fail "health: lost, and not logged"
+    new_interface
+    ip -n "${B}" link set veth-b up
+    has_state 2
+    sleep 2 # until a has forgotten the old one's MAC address
+    round_trips "health, replaced" 100
+    at_least b 3000 "datagrams received by AF_XDP"
+    stop_driver a
+    stop_driver b
+    grep -q "^xsk: opened again: veth-b queue 0 to 1, native XDP, copy mode" "${OUT}/driver-b" ||
+        fail "health: the driver did not say that it opened AF_XDP again"
+    recovery
+    printf '%-24s passed\n' "health"
+}
+
+# b's interface, as another one of the same name, which is still down
+new_interface() {
+    ip link add veth-b netns "${B}" numrxqueues 2 numtxqueues 2 type veth peer name to-b netns "${NETWORK}" \
+        numrxqueues 1 numtxqueues 2
+    ip netns exec "${NETWORK}" ethtool -L to-b tx 1
+    ip -n "${B}" addr add 10.98.0.2/24 dev veth-b
+    ip -n "${NETWORK}" link set to-b master bridge up
+    ip netns exec "${B}" ethtool -K veth-b tx off >/dev/null
+    ip -n "${A}" neigh flush dev veth-a
+}
+
+# A stream goes on while the interface is replaced, over and over, and every byte must be right.
+recovery() {
+    rm -f "${OUT}"/*
+    start_driver a xdp
+    start_driver b xdp
+    local stream=(10.98.0.2 20140 5000 1 0 1000) sender checker before
+    (in_space a "${CONTENT}" send "${stream[@]}") >"${OUT}/sender" 2>&1 &
+    sender=$!
+    (in_space b "${CONTENT}" check "${stream[@]}") >"${OUT}/checker" 2>&1 &
+    checker=$!
+    sleep 1
+    for _ in 1 2 3; do
+        at_least b 100 "datagrams received by AF_XDP"
+        ip -n "${B}" link del veth-b
+        has_state 0
+        new_interface
+        ip -n "${B}" link set veth-b up
+        has_state 2
+        before="$(shown b "datagrams received by AF_XDP")"
+        sleep 1
+        at_least b $((before + 100)) "datagrams received by AF_XDP"
+    done
+
+    # One that AF_XDP cannot open at first, and a channel that is opened meanwhile.
+    ip -n "${B}" link del veth-b
+    has_state 0
+    new_interface
+    ip -n "${B}" link set veth-b mtu 9000
+    ip -n "${NETWORK}" link set to-b mtu 9000
+    ip -n "${B}" link set veth-b up
+    (in_space b "${BINARIES}/cpong" -c "${PING_CHANNEL}" -C "${PONG_CHANNEL}") >"${OUT}/pong" 2>&1 &
+    local pong=$!
+    sleep 2
+    has_state 0
+    logged "cannot open AF_XDP again: .*its MTU is 9000" || fail "recovery: no reason logged"
+    ip -n "${NETWORK}" link set to-b mtu 1500
+    ip -n "${B}" link set veth-b mtu 1500
+    sleep 4 # the pause may have grown to that
+    has_state 2
+    (in_space a timeout 20 "${BINARIES}/cping" -c "${PING_CHANNEL}" -C "${PONG_CHANNEL}" -m 2000 -w 10) \
+        >"${OUT}/ping" 2>&1 || fail "recovery: ping"
+    kill -INT "${pong}"
+    wait "${pong}" || true
+    kill -INT "${checker}" || fail "recovery: the stream ended"
+    wait "${checker}" || fail "recovery: the stream"
+    kill -INT "${sender}"
+    wait "${sender}" || fail "recovery: the stream's sender"
+
+    # Stopped while AF_XDP is lost
+    ip -n "${B}" link del veth-b
+    has_state 0
+    stop_driver a
+    kill -INT "${DRIVER[b]}"
+    for _ in $(seq 50); do
+        kill -0 "${DRIVER[b]}" 2>/dev/null || break
+        sleep 0.1
+    done
+    ! kill -0 "${DRIVER[b]}" 2>/dev/null || fail "recovery: the driver does not stop"
+    wait "${DRIVER[b]}" || (($? == 2)) || fail "recovery: the driver's exit"
+    new_interface
+    ip -n "${B}" link set veth-b up
+}
+
 # refused <name> <message> <variables...>
 refused() {
     local name="$1" message="$2"
@@ -622,12 +775,14 @@ run() {
         smaller_mtu
         long_datagrams
         ;;
+    health) health ;;
+    service) service ;;
     unbound) unbound ;;
     *) fail "no test named $1" ;;
     esac
 }
 
-(($#)) || set -- ping stream others contents churn counters queues paths unbound
+(($#)) || set -- ping stream others contents churn counters queues paths health service unbound
 for name in "$@"; do
     run "${name}"
 done

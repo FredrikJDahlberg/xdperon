@@ -9,10 +9,15 @@
 // The sender and the receiver share the AF_XDP sockets, whose rings are for one thread. So the driver must run both on
 // the same one: its threading mode SHARED_NETWORK, SHARED or INVOKER. The conductor opens and closes channels on a
 // thread of its own and touches only the map of ports.
+//
+// When AF_XDP is lost, as its interface was replaced, the kernel carries everything, and a thread that is there only
+// then opens it again: see reopen.
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +41,7 @@ enum
     COUNT_INTERVAL_MS = 1000,
     PATH_INTERVAL_MS = 1000, // between looks at the MTU of the route to a peer
     ANY_PATH_PAYLOAD = 548,  // fits every path, so it needs no look: 576 bytes, less the headers
+    LONGEST_PAUSE_S = 64,    // between attempts to open AF_XDP again
     DISCARD_PORT = 9,
     IP_AND_UDP_LENGTH = 28,
     MOST_NOTICES = 100,      // of channels left to the kernel, as a driver may open them without end
@@ -59,6 +65,8 @@ enum counter
     STRAYS,
     INTERFACE_DROPS,
     KERNEL_CHANNELS,
+    STATE,
+    WAKE_FAILURES,
     COUNTERS
 };
 
@@ -74,7 +82,13 @@ static const char* const counter_labels[COUNTERS] = {
     "xdperon: datagrams on another queue, left to the kernel",
     "xdperon: packets dropped by the interface, of any traffic",
     "xdperon: open channels left to the kernel",
+    "xdperon: AF_XDP is lost 0, down 1, copying 2, zero-copy 3",
+    "xdperon: times that the kernel refused to send for AF_XDP",
 };
+_Static_assert(STATE == XDPERON_STATE_ID, "clients find it by this number");
+_Static_assert((int)XDPERON_LOST == (int)XSK_LOST && (int)XDPERON_DOWN == (int)XSK_DOWN &&
+                   (int)XDPERON_COPYING == (int)XSK_COPYING && (int)XDPERON_ZERO_COPY == (int)XSK_ZERO_COPY,
+               "clients know the same states");
 
 // The sender's or the receiver's poller. Either may find the other's datagrams in the ring, so each one's callback is
 // kept from its last poll.
@@ -94,6 +108,7 @@ struct channel
 {
     bool on_xdp;             // or left to Aeron's UDP transport, as AF_XDP cannot carry it
     uint16_t port;           // network byte order
+    uint8_t type_of_service; // for what it sends
     int64_t active_until_ms; // its socket: see receive_from_socket
     struct owner* owner;
     // Its counter, when it is left to the kernel: 1 while it is open. NULL without.
@@ -105,7 +120,18 @@ struct channel
 
 static struct
 {
-    struct transport* xsk; // NULL while closed
+    bool open;
+    // AF_XDP can be used. The network thread's to write. While it is false, xsk is the reopening thread's.
+    bool working;
+    struct transport* xsk; // NULL while there is none. Changed, and used by the conductor, under ports_lock
+    bool ports[65536];     // those that AF_XDP is to receive, under ports_lock
+    struct transport_options options;
+    const char* address_interface;
+    cpu_set_t cores; // that the driver was started on
+    pthread_t reopening;
+    atomic_bool reopened;
+    struct xsk_counts earlier; // of the transports before this one
+    struct xsk_counts shown;
     int users;
     uint32_t ip; // network byte order
     size_t max_payload;
@@ -121,8 +147,16 @@ static struct
     int64_t received; // in this poll, not counted yet
     int64_t count_at_ms;
     volatile int64_t* counters[COUNTERS];
+    enum xsk_state state; // when last looked at
+    aeron_distinct_error_log_t* error_log;
+    volatile int64_t* errors; // the driver's count of them
     uint64_t socket_checks; // of channels that AF_XDP carries
 } engine;
+
+static pthread_mutex_t ports_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t stop_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t stop_changed = PTHREAD_COND_INITIALIZER;
+static bool stop_reopening;
 
 static int64_t coarse_ms(void)
 {
@@ -155,10 +189,39 @@ static void add_to(enum counter counter, int64_t more)
     aeron_counter_get_and_add_release(engine.counters[counter], more);
 }
 
+// In the driver's error log, where it is looked for when something is wrong. From any thread.
+static void log_error(const char* text)
+{
+    aeron_distinct_error_log_record(engine.error_log, ENETDOWN, text);
+    aeron_counter_increment(engine.errors);
+}
+
+static void tell_state(enum xsk_state state)
+{
+    if (state != engine.state && state <= XSK_DOWN)
+    {
+        log_error(state == XSK_LOST
+                      ? "xdperon: AF_XDP is lost, as its interface is gone or its XDP program was taken off: the "
+                        "kernel carries everything until it can be opened again"
+                      : "xdperon: the interface of AF_XDP is down");
+    }
+    engine.state = state;
+    aeron_counter_set_release(engine.counters[STATE], state);
+}
+
 static void count_the_rest(void)
 {
     struct xsk_counts counts;
     xsk_count(engine.xsk, &counts);
+    counts.wake_failures += engine.earlier.wake_failures;
+    counts.damaged += engine.earlier.damaged;
+    counts.full += engine.earlier.full;
+    counts.dropped += engine.earlier.dropped;
+    counts.strays += engine.earlier.strays;
+    counts.interface_dropped += engine.earlier.interface_dropped;
+    engine.shown = counts;
+    tell_state(counts.state);
+    aeron_counter_set_release(engine.counters[WAKE_FAILURES], (int64_t)counts.wake_failures);
     aeron_counter_set_release(engine.counters[DAMAGED], (int64_t)counts.damaged);
     aeron_counter_set_release(engine.counters[BUFFERS_FULL], (int64_t)counts.full);
     aeron_counter_set_release(engine.counters[KERNEL_DROPS], (int64_t)counts.dropped);
@@ -245,6 +308,13 @@ static bool fits_path(struct peer* peer, size_t length)
     return length <= peer->path_payload;
 }
 
+static void use_xsk(void)
+{
+    const size_t fits = xsk_max_payload(engine.xsk);
+    engine.max_payload = fits < MAX_FRAME_PAYLOAD ? fits : MAX_FRAME_PAYLOAD;
+    engine.working = true;
+}
+
 static int open_engine(aeron_driver_context_t* context)
 {
     const char* interface = getenv("XDPERON_INTERFACE");
@@ -305,18 +375,27 @@ static int open_engine(aeron_driver_context_t* context)
     }
 
     memset(&engine, 0, sizeof(engine));
+    engine.options = options;
+    engine.address_interface = address_interface;
+    if (sched_getaffinity(0, sizeof(engine.cores), &engine.cores) < 0)
+    {
+        AERON_SET_ERR(errno, "%s", "cannot tell the cores to run on");
+        return -1;
+    }
     engine.ip = options.local_ip;
     engine.now_ms = coarse_ms();
     engine.report = report;
     engine.counter_type = (int32_t)counter_type;
+    engine.state = XSK_COPYING; // any that works: the first look comes at once
+    engine.error_log = context->error_log;
+    engine.errors = aeron_system_counter_addr(context->system_counters, AERON_SYSTEM_COUNTER_ERRORS);
     engine.xsk = xsk_open(&options);
     if (!engine.xsk)
     {
         AERON_SET_ERR(EIO, "%s", xsk_error());
         return -1;
     }
-    const size_t fits = xsk_max_payload(engine.xsk);
-    engine.max_payload = fits < MAX_FRAME_PAYLOAD ? fits : MAX_FRAME_PAYLOAD;
+    use_xsk();
     engine.route = open_route_socket();
     if (engine.route < 0 || allocate_counters(context->counters_manager) < 0)
     {
@@ -324,17 +403,127 @@ static int open_engine(aeron_driver_context_t* context)
         {
             close(engine.route);
         }
-        engine.xsk->close(engine.xsk);
+        xsk_close(engine.xsk);
         engine.xsk = NULL;
         return -1;
     }
     printf("xsk: %s\n", xsk_description(engine.xsk));
+    engine.open = true;
     return 0;
+}
+
+// Returns true when it is to stop.
+static bool pause_reopening(time_t seconds)
+{
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += seconds;
+    pthread_mutex_lock(&stop_lock);
+    while (!stop_reopening && pthread_cond_timedwait(&stop_changed, &stop_lock, &until) == 0)
+    {
+    }
+    const bool stop = stop_reopening;
+    pthread_mutex_unlock(&stop_lock);
+    return stop;
+}
+
+// With the address that the channels are bound to, or AF_XDP would receive nothing for them.
+static bool is_interface_back(void)
+{
+    uint32_t ip;
+    return is_interface_up(engine.options.interface) && find_interface_ip(engine.address_interface, &ip) &&
+           ip == engine.ip && !is_behind_vlan(engine.address_interface, engine.options.interface);
+}
+
+// A thread of its own, as opening takes long enough to hold all channels up. The old sockets are closed first, as the
+// queues may be the same ones. Each attempt can interrupt the interface, which carries the kernel's traffic meanwhile,
+// so they get rarer.
+static void* reopen(void* unused)
+{
+    (void)unused;
+    pthread_setname_np(pthread_self(), "xdperon-reopen"); // or it has the network thread's
+    pthread_mutex_lock(&ports_lock);
+    struct transport* old = engine.xsk;
+    engine.xsk = NULL;
+    pthread_mutex_unlock(&ports_lock);
+    xsk_close(old);
+
+    struct transport* fresh = NULL;
+    time_t pause = 1;
+    while (!fresh)
+    {
+        const bool back = is_interface_back();
+        fresh = back ? xsk_open(&engine.options) : NULL;
+        if (back && !fresh)
+        {
+            char text[320];
+            snprintf(text, sizeof(text), "xdperon: cannot open AF_XDP again: %s", xsk_error());
+            log_error(text);
+        }
+        if (!fresh && pause_reopening(back ? pause : 1))
+        {
+            return NULL;
+        }
+        pause = !back ? 1 : pause < LONGEST_PAUSE_S ? 2 * pause : LONGEST_PAUSE_S;
+    }
+
+    printf("xsk: opened again: %s\n", xsk_description(fresh));
+    fflush(stdout);
+    pthread_mutex_lock(&ports_lock);
+    for (uint32_t port = 0; port < 65536; ++port)
+    {
+        // One that fails is left to its socket, as it was until now.
+        if (engine.ports[port] && !xsk_add_port(fresh, (uint16_t)port))
+        {
+            log_error("xdperon: cannot give AF_XDP all ports again");
+        }
+    }
+    engine.xsk = fresh;
+    pthread_mutex_unlock(&ports_lock);
+    atomic_store_explicit(&engine.reopened, true, memory_order_release);
+    return NULL;
+}
+
+// A new thread would run where the network thread is pinned, and take its time.
+static void start_reopening(void)
+{
+    engine.working = false;
+    engine.earlier = engine.shown;
+    atomic_store_explicit(&engine.reopened, false, memory_order_relaxed);
+    stop_reopening = false;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setaffinity_np(&attributes, sizeof(engine.cores), &engine.cores);
+    if (pthread_create(&engine.reopening, &attributes, reopen, NULL) != 0)
+    {
+        engine.working = true; // tries again when the state is next looked at
+    }
+    pthread_attr_destroy(&attributes);
+}
+
+static void use_reopened(void)
+{
+    pthread_join(engine.reopening, NULL);
+    memset(&engine.peers, 0, sizeof(engine.peers)); // it may be another network
+    use_xsk();
+    engine.count_at_ms = 0;
 }
 
 static void close_engine(void)
 {
-    count_the_rest();
+    engine.open = false;
+    if (engine.working)
+    {
+        count_the_rest();
+    }
+    else
+    {
+        pthread_mutex_lock(&stop_lock);
+        stop_reopening = true;
+        pthread_cond_signal(&stop_changed);
+        pthread_mutex_unlock(&stop_lock);
+        pthread_join(engine.reopening, NULL);
+    }
     if (engine.report)
     {
         printf("aeron: sent %llu datagrams by AF_XDP and %llu by the kernel, received %llu and %llu, dropped %llu\n",
@@ -342,12 +531,18 @@ static void close_engine(void)
                (unsigned long long)*engine.counters[RECEIVED], (unsigned long long)*engine.counters[RECEIVED_BY_KERNEL],
                (unsigned long long)*engine.counters[UNCLAIMED]);
         printf("aeron: checked those channels' sockets %llu times\n", (unsigned long long)engine.socket_checks);
-        engine.xsk->report(engine.xsk);
+        if (engine.xsk)
+        {
+            xsk_report(engine.xsk);
+        }
         fflush(stdout);
     }
     close(engine.route);
-    engine.xsk->close(engine.xsk);
-    engine.xsk = NULL;
+    if (engine.xsk)
+    {
+        xsk_close(engine.xsk);
+        engine.xsk = NULL;
+    }
 }
 
 static struct owner* find_owner(const aeron_udp_transport_poller_t* poller)
@@ -380,7 +575,7 @@ static int poller_init(aeron_udp_transport_poller_t* poller, aeron_driver_contex
         return -1;
     }
     struct owner* owner = &engine.owners[affinity == AERON_UDP_CHANNEL_TRANSPORT_AFFINITY_RECEIVER];
-    if (engine.xsk && owner->poller)
+    if (engine.open && owner->poller)
     {
         AERON_SET_ERR(EBUSY, "%s", "another media driver in this process uses AF_XDP");
         return -1;
@@ -389,7 +584,7 @@ static int poller_init(aeron_udp_transport_poller_t* poller, aeron_driver_contex
     {
         return -1;
     }
-    if (!engine.xsk && open_engine(context) < 0)
+    if (!engine.open && open_engine(context) < 0)
     {
         aeron_udp_transport_poller_close(poller);
         return -1;
@@ -490,7 +685,7 @@ static int receive_from_socket(aeron_udp_channel_transport_t* transport, struct 
 {
     struct channel* channel = transport->bindings_clientd;
     const bool on_xdp = channel && channel->on_xdp;
-    if (on_xdp && !engine.sockets_due && engine.now_ms >= channel->active_until_ms)
+    if (on_xdp && engine.working && !engine.sockets_due && engine.now_ms >= channel->active_until_ms)
     {
         return 0;
     }
@@ -527,23 +722,34 @@ static int poller_poll(aeron_udp_transport_poller_t* poller, struct mmsghdr* mes
     engine.sockets_due = *looked != engine.now_ms;
     *looked = engine.now_ms;
 
-    engine.xsk->poll(engine.xsk, on_datagram, NULL);
-    if (engine.received)
+    if (!engine.working && atomic_load_explicit(&engine.reopened, memory_order_acquire))
     {
-        add_to(RECEIVED, engine.received);
-        engine.received = 0;
+        use_reopened();
     }
-    if (engine.now_ms >= engine.count_at_ms)
+    if (engine.working)
     {
-        count_the_rest();
-        engine.count_at_ms = engine.now_ms + COUNT_INTERVAL_MS;
+        xsk_poll(engine.xsk, on_datagram, NULL);
+        if (engine.received)
+        {
+            add_to(RECEIVED, engine.received);
+            engine.received = 0;
+        }
+        if (engine.now_ms >= engine.count_at_ms)
+        {
+            count_the_rest();
+            engine.count_at_ms = engine.now_ms + COUNT_INTERVAL_MS;
+            if (engine.state == XSK_LOST)
+            {
+                start_reopening();
+            }
+        }
     }
     const int datagrams = owner->datagrams;
     *bytes += owner->bytes;
     owner->datagrams = 0;
     owner->bytes = 0;
 
-    if (!engine.sockets_due && owner->kernel_channels == 0 && engine.now_ms >= owner->active_until_ms)
+    if (engine.working && !engine.sockets_due && owner->kernel_channels == 0 && engine.now_ms >= owner->active_until_ms)
     {
         return datagrams;
     }
@@ -646,6 +852,27 @@ static void hide_kernel_channel(const struct channel* channel)
     }
 }
 
+// While there is no AF_XDP, the port is only remembered.
+static bool open_port(uint16_t port)
+{
+    pthread_mutex_lock(&ports_lock);
+    engine.ports[port] = !engine.xsk || xsk_add_port(engine.xsk, port);
+    const bool opened = engine.ports[port];
+    pthread_mutex_unlock(&ports_lock);
+    return opened;
+}
+
+static void close_port(uint16_t port)
+{
+    pthread_mutex_lock(&ports_lock);
+    engine.ports[port] = false;
+    if (engine.xsk)
+    {
+        xsk_remove_port(engine.xsk, port);
+    }
+    pthread_mutex_unlock(&ports_lock);
+}
+
 static int channel_init(aeron_udp_channel_transport_t* transport, struct sockaddr_storage* bind_address,
                         struct sockaddr_storage* multicast_interface, struct sockaddr_storage* connect_address,
                         aeron_udp_channel_transport_params_t* params, aeron_driver_context_t* context,
@@ -657,7 +884,7 @@ static int channel_init(aeron_udp_channel_transport_t* transport, struct sockadd
         return -1;
     }
 
-    if (affinity == AERON_UDP_CHANNEL_TRANSPORT_AFFINITY_CONDUCTOR || !engine.xsk)
+    if (affinity == AERON_UDP_CHANNEL_TRANSPORT_AFFINITY_CONDUCTOR || !engine.open)
     {
         return 0;
     }
@@ -674,7 +901,7 @@ static int channel_init(aeron_udp_channel_transport_t* transport, struct sockadd
     const bool multicast = is_multicast(transport, bind_address);
     const enum xdperon_reason reason = why_not(multicast, params, &local);
     struct channel* channel = calloc(1, sizeof(*channel));
-    if (!channel || (!reason && !xsk_add_port(engine.xsk, port)))
+    if (!channel || (!reason && !open_port(port)))
     {
         AERON_SET_ERR(channel ? EIO : ENOMEM, "%s", channel ? xsk_error() : "out of memory");
         free(channel);
@@ -683,6 +910,7 @@ static int channel_init(aeron_udp_channel_transport_t* transport, struct sockadd
     }
     channel->on_xdp = !reason;
     channel->port = port;
+    channel->type_of_service = params->socket_tos == AERON_NULL_VALUE ? 0 : (uint8_t)params->socket_tos;
     transport->bindings_clientd = channel;
     if (reason)
     {
@@ -696,9 +924,9 @@ static int channel_close(aeron_udp_channel_transport_t* transport)
     struct channel* channel = transport->bindings_clientd;
     if (channel && transport->fd != -1)
     {
-        if (engine.xsk && channel->on_xdp)
+        if (engine.open && channel->on_xdp)
         {
-            xsk_remove_port(engine.xsk, channel->port);
+            close_port(channel->port);
         }
         hide_kernel_channel(channel);
         free(channel);
@@ -713,7 +941,7 @@ static int channel_send(aeron_udp_channel_data_paths_t* data_paths, aeron_udp_ch
     const struct channel* channel = transport->bindings_clientd;
     const struct sockaddr_in* to =
         (const struct sockaddr_in*)(transport->connected_address ? transport->connected_address : address);
-    struct peer* peer = channel && channel->on_xdp && to->sin_family == AF_INET
+    struct peer* peer = engine.working && channel && channel->on_xdp && to->sin_family == AF_INET
                             ? peers_find(&engine.peers, to->sin_addr.s_addr, engine.now_ms)
                             : NULL;
     for (size_t i = 0; peer && i < count; ++i)
@@ -741,8 +969,8 @@ static int channel_send(aeron_udp_channel_data_paths_t* data_paths, aeron_udp_ch
     struct packet_address destination = { .ip = to->sin_addr.s_addr, .port = to->sin_port };
     memcpy(destination.mac, peer->mac, PACKET_MAC_LENGTH);
     size_t sent = 0;
-    while (sent < count && xsk_queue(engine.xsk, channel->port, &destination, messages[sent].iov_base,
-                                     messages[sent].iov_len))
+    while (sent < count && xsk_queue(engine.xsk, channel->port, channel->type_of_service, &destination,
+                                     messages[sent].iov_base, messages[sent].iov_len))
     {
         *bytes += (int64_t)messages[sent].iov_len;
         ++sent;

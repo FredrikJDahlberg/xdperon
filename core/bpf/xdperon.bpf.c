@@ -36,7 +36,8 @@ struct endpoint
 struct
 {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 4096);
+    __uint(max_entries, 65536); // every port there is
+    __uint(map_flags, BPF_F_NO_PREALLOC);
     __type(key, struct endpoint);
     __type(value, __u8);
 } endpoints SEC(".maps");

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // The interface of libxdperon.a: one UDP endpoint over AF_XDP. For one thread; polling and sending do not block.
-// struct transport is apart from AF_XDP, so that a program can put another kind of socket behind it.
 #ifndef XDPERON_TRANSPORT_H
 #define XDPERON_TRANSPORT_H
 
@@ -36,21 +35,22 @@ struct transport_options
 typedef void (*transport_handler)(void* context, const struct packet_address* from, const struct packet_address* to,
                                   uint8_t* payload, size_t length);
 
-struct transport
-{
-    // Polls once, giving each datagram received to the handler. The handler may send.
-    void (*poll)(struct transport* self, transport_handler handler, void* context);
-    // Returns false when there is no room; try again after a poll.
-    bool (*send)(struct transport* self, const struct packet_address* to, const uint8_t* payload, size_t length);
-    // Prints counters that explain missing datagrams.
-    void (*report)(struct transport* self);
-    void (*close)(struct transport* self);
-};
+struct transport;
 
 // Returns NULL when it cannot open, and xsk_error() says why. Without a local port it receives nothing until one is
 // added.
 struct transport* xsk_open(const struct transport_options* options);
 const char* xsk_error(void);
+void xsk_close(struct transport* self);
+
+// Polls once, giving each datagram received to the handler. The handler may send.
+void xsk_poll(struct transport* self, transport_handler handler, void* context);
+
+// Returns false when there is no room; try again after a poll.
+bool xsk_send(struct transport* self, const struct packet_address* to, const uint8_t* payload, size_t length);
+
+// Prints counters that explain missing datagrams.
+void xsk_report(struct transport* self);
 
 // What was opened: the interface, its queues, and whether it is zero-copy.
 const char* xsk_description(const struct transport* self);
@@ -64,19 +64,29 @@ size_t xsk_max_payload(const struct transport* self);
 bool xsk_add_port(struct transport* self, uint16_t port);
 void xsk_remove_port(struct transport* self, uint16_t port);
 
-// Like send, but from a port of choice, and nothing need leave before xsk_flush. Both also return false, always, for a
-// payload longer than xsk_max_payload.
-bool xsk_queue(struct transport* self, uint16_t from_port, const struct packet_address* to, const uint8_t* payload,
-               size_t length);
+// Like xsk_send, but from a port and with a type of service (the IP header's byte) of choice, and nothing need leave
+// before xsk_flush. Both also return false, always, for a payload longer than xsk_max_payload.
+bool xsk_queue(struct transport* self, uint16_t from_port, uint8_t type_of_service, const struct packet_address* to,
+               const uint8_t* payload, size_t length);
 void xsk_flush(struct transport* self);
 
 // Whether that many datagrams can be queued now, for a caller that must queue all of them or none.
 bool xsk_has_room(struct transport* self, uint32_t count);
 
-// Totals since the socket was opened. The first two cost nothing to read, the strays a system call, what the kernel
-// dropped one for each queue, and what the interface dropped three.
+enum xsk_state
+{
+    XSK_LOST,      // the interface is gone, or the XDP program was taken off it: close this one and open another
+    XSK_DOWN,      // the interface is down, and AF_XDP goes on when it is up again
+    XSK_COPYING,   // works, without zero-copy
+    XSK_ZERO_COPY  // works
+};
+
+// The state, and totals since the socket was opened. The strays and what the kernel dropped for each queue take a
+// system call each to read, the state two, and what the interface dropped three. The others cost nothing.
 struct xsk_counts
 {
+    enum xsk_state state;   // now
+    uint64_t wake_failures; // times that the kernel refused to send what was queued, other than for being busy
     uint64_t damaged; // received with a wrong checksum
     uint64_t full;    // times that there were too few send buffers
     uint64_t dropped; // by the kernel, on their way to the socket; with zero-copy the interface drops them instead
@@ -88,6 +98,9 @@ void xsk_count(struct transport* self, struct xsk_counts* counts);
 
 // Reads the interface's IPv4 address, in network byte order. Returns false, with errno set, when it has none.
 bool find_interface_ip(const char* interface, uint32_t* ip);
+
+// Whether the interface is there and up.
+bool is_interface_up(const char* interface);
 
 // Whether address_interface is a VLAN on the interface, or has one in between. AF_XDP cannot carry its datagrams: the
 // network card may take the tag off before the XDP program sees them, and what is sent would have none.

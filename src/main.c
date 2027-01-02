@@ -44,9 +44,16 @@ struct arguments
     size_t size;
 };
 
+// What the pings go over: the other one is NULL.
+struct socket
+{
+    struct transport* xsk;
+    struct udp* udp;
+};
+
 struct pong_state
 {
-    struct transport* transport;
+    const struct socket* socket;
     uint64_t replied;
     uint64_t refused;
 };
@@ -63,6 +70,23 @@ struct ping_state
     uint64_t seen[SEEN]; // the last sequence received in each place, plus 1
 };
 
+static void poll_socket(const struct socket* socket, transport_handler handler, void* context)
+{
+    if (socket->xsk)
+    {
+        xsk_poll(socket->xsk, handler, context);
+    }
+    else
+    {
+        udp_poll(socket->udp, handler, context);
+    }
+}
+
+static bool send_to(const struct socket* socket, const struct packet_address* to, const uint8_t* payload, size_t length)
+{
+    return socket->xsk ? xsk_send(socket->xsk, to, payload, length) : udp_send(socket->udp, to, payload, length);
+}
+
 static void on_ping(void* context, const struct packet_address* from, const struct packet_address* to, uint8_t* payload,
                     size_t length)
 {
@@ -78,7 +102,7 @@ static void on_ping(void* context, const struct packet_address* from, const stru
     {
         return;
     }
-    if (state->transport->send(state->transport, from, payload, length))
+    if (send_to(state->socket, from, payload, length))
     {
         ++state->replied;
     }
@@ -126,18 +150,18 @@ static void on_pong(void* context, const struct packet_address* from, const stru
     }
 }
 
-static void run_pong(struct transport* transport)
+static void run_pong(const struct socket* socket)
 {
-    struct pong_state state = { .transport = transport };
+    struct pong_state state = { .socket = socket };
     printf("pong: ready\n");
     while (running)
     {
-        transport->poll(transport, on_ping, &state);
+        poll_socket(socket, on_ping, &state);
     }
     printf("pong: replied %llu, refused %llu\n", (unsigned long long)state.replied, (unsigned long long)state.refused);
 }
 
-static void run_ping(struct transport* transport, const struct arguments* arguments)
+static void run_ping(const struct socket* socket, const struct arguments* arguments)
 {
     static struct ping_state state;
     uint8_t payload[MAX_PAYLOAD] = { 0 };
@@ -174,7 +198,7 @@ static void run_ping(struct transport* transport, const struct arguments* argume
             message.sequence = sent;
             message.due_ns = due;
             memcpy(payload, &message, sizeof(message));
-            if (transport->send(transport, &arguments->peer, payload, arguments->size))
+            if (send_to(socket, &arguments->peer, payload, arguments->size))
             {
                 ++sent;
             }
@@ -183,11 +207,11 @@ static void run_ping(struct transport* transport, const struct arguments* argume
                 ++refused;
             }
         }
-        transport->poll(transport, on_pong, &state);
+        poll_socket(socket, on_pong, &state);
     }
     for (const uint64_t drained = now_ns() + DRAIN_NS; state.received < sent && now_ns() < drained;)
     {
-        transport->poll(transport, on_pong, &state);
+        poll_socket(socket, on_pong, &state);
     }
 
     printf("ping: sent %llu, lost %lld, reordered %llu, duplicated %llu, refused %llu\n", (unsigned long long)sent,
@@ -378,18 +402,23 @@ int main(int argc, char** argv)
 
     stop_on_signals();
 
-    struct transport* transport = arguments.xdp ? xsk_open(&arguments.transport) : udp_open(&arguments.transport);
-    if (!transport)
-    {
-        fail("%s", xsk_error());
-    }
+    struct socket socket = { 0 };
     if (arguments.xdp)
     {
-        printf("xsk: %s\n", xsk_description(transport));
-        if (arguments.ping && arguments.size > xsk_max_payload(transport))
+        socket.xsk = xsk_open(&arguments.transport);
+        if (!socket.xsk)
         {
-            fail("--size is at most %zu with this interface's MTU", xsk_max_payload(transport));
+            fail("%s", xsk_error());
         }
+        printf("xsk: %s\n", xsk_description(socket.xsk));
+        if (arguments.ping && arguments.size > xsk_max_payload(socket.xsk))
+        {
+            fail("--size is at most %zu with this interface's MTU", xsk_max_payload(socket.xsk));
+        }
+    }
+    else
+    {
+        socket.udp = udp_open(&arguments.transport);
     }
     if (arguments.ping)
     {
@@ -398,13 +427,20 @@ int main(int argc, char** argv)
         {
             fail("no MAC address found for the peer: give --peer-mac");
         }
-        run_ping(transport, &arguments);
+        run_ping(&socket, &arguments);
     }
     else
     {
-        run_pong(transport);
+        run_pong(&socket);
     }
-    transport->report(transport);
-    transport->close(transport);
+    if (socket.xsk)
+    {
+        xsk_report(socket.xsk);
+        xsk_close(socket.xsk);
+    }
+    else
+    {
+        udp_close(socket.udp);
+    }
     return 0;
 }

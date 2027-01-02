@@ -5,7 +5,14 @@
 
 #include "../core/transport.h"
 
+struct udp;
+
 // Exits the process with a message when it cannot open.
-struct transport* udp_open(const struct transport_options* options);
+struct udp* udp_open(const struct transport_options* options);
+void udp_close(struct udp* self);
+
+// These two are as xsk_poll and xsk_send.
+void udp_poll(struct udp* self, transport_handler handler, void* context);
+bool udp_send(struct udp* self, const struct packet_address* to, const uint8_t* payload, size_t length);
 
 #endif

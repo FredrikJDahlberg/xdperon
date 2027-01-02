@@ -56,7 +56,7 @@ static void send_back(void* context, const struct packet_address* from, const st
     (void)to;
     struct echo* echo = context;
     // False means that no send buffer is free. As with any UDP, the datagram is lost then, unless the program keeps it.
-    echo->returned += echo->transport->send(echo->transport, from, payload, length);
+    echo->returned += xsk_send(echo->transport, from, payload, length);
 }
 
 static void check_answer(void* context, const struct packet_address* from, const struct packet_address* to,
@@ -79,7 +79,7 @@ static int answer(struct transport* transport)
     // Polling does not block, so this keeps a core busy: that is what saves the time of waking up.
     while (running)
     {
-        transport->poll(transport, send_back, &echo);
+        xsk_poll(transport, send_back, &echo);
     }
     printf("sent back %llu datagrams\n", echo.returned);
     return 0;
@@ -102,10 +102,10 @@ static int ask(struct transport* transport, const char* interface, struct reques
     // Nothing is sent again by the library.
     for (int attempt = 0; running && attempt < ATTEMPTS; ++attempt)
     {
-        transport->send(transport, &request->peer, request->text, request->length);
+        xsk_send(transport, &request->peer, request->text, request->length);
         for (const int64_t end = now_ms() + ATTEMPT_MS; running && now_ms() < end;)
         {
-            transport->poll(transport, check_answer, request);
+            xsk_poll(transport, check_answer, request);
             if (request->answered)
             {
                 puts("answered");
@@ -169,6 +169,6 @@ int main(int argc, char** argv)
     {
         result = answer(transport);
     }
-    transport->close(transport);
+    xsk_close(transport);
     return result;
 }
