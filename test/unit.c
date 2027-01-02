@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Tests of the parts that need no network.
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
+#include "../core/capture.h"
 #include "../core/packet.h"
 #include "../core/peers.h"
 #include "../src/histogram.h"
@@ -207,8 +212,76 @@ static void the_newest_peers_are_kept(void)
     }
 }
 
+// Reads one record as xdperon-capture does, and says whether it is the one of that number.
+static bool is_captured(struct capture_control* control, const uint8_t* ring, uint32_t number, size_t length)
+{
+    const uint8_t* at = ring + control->head % CAPTURE_RING_SIZE;
+    struct capture_record record;
+    uint32_t first;
+    memcpy(&record, at, sizeof(record));
+    memcpy(&first, at + sizeof(record), sizeof(first));
+    control->head += capture_record_size(length);
+    return record.length == length && record.time_ns == number && record.interface == 1 &&
+           record.sent == (number % 2 == 1) && first == number && at[sizeof(record) + length - 1] == 0x5a;
+}
+
+static void frames_are_captured_while_there_is_a_reader(void)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/xdperon-unit-%d", (int)getpid());
+    struct capture* capture = capture_open(path, (const char* const[]){ "one", "two" }, 2);
+    CHECK(capture && capture_find(capture, "two") == 1 && capture_find(capture, "three") == -1);
+    const int file = open(path, O_RDWR);
+    struct capture_control* control = mmap(NULL, sizeof(*control), PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+    const uint8_t* ring = capture_map_ring(file);
+    CHECK(control != MAP_FAILED && ring && control->magic == CAPTURE_MAGIC && control->writer_ms);
+
+    capture_look(capture, 10000);
+    CHECK(!capture_is_on(capture));
+    control->reader_ms = 10000;
+    capture_look(capture, 10000 + CAPTURE_READER_LIFETIME_MS - 1);
+    CHECK(capture_is_on(capture) && control->writing);
+
+    // More than the ring holds, three times over, with a length that puts records across its end
+    uint8_t frame[1501];
+    memset(frame, 0x5a, sizeof(frame));
+    const uint32_t fit = CAPTURE_RING_SIZE / (uint32_t)capture_record_size(sizeof(frame));
+    uint32_t number = 0;
+    for (uint64_t left_out = 5; left_out <= 15; left_out += 5)
+    {
+        const uint32_t first = number;
+        for (uint32_t i = 0; i < fit + 5; ++i, ++number)
+        {
+            memcpy(frame, &number, sizeof(number));
+            capture_add(capture, 1, number % 2 == 1, frame, sizeof(frame), number);
+        }
+        CHECK(control->left_out == left_out);
+        for (uint32_t i = 0; i < fit; ++i)
+        {
+            CHECK(is_captured(control, ring, first + i, sizeof(frame)));
+        }
+        CHECK(control->head == control->tail);
+    }
+
+    // What a reader could write there does no harm.
+    control->head = control->tail + 8;
+    capture_add(capture, 1, false, frame, sizeof(frame), 0);
+    control->head = control->tail - CAPTURE_RING_SIZE - 8;
+    capture_add(capture, 1, false, frame, sizeof(frame), 0);
+    CHECK(control->left_out == 17);
+
+    capture_look(capture, 10000 + CAPTURE_READER_LIFETIME_MS);
+    CHECK(!capture_is_on(capture) && !control->writing);
+    capture_close(capture);
+    CHECK(access(path, F_OK) != 0);
+    munmap(control, sizeof(*control));
+    munmap((void*)ring, 2 * (size_t)CAPTURE_RING_SIZE);
+    close(file);
+}
+
 int main(void)
 {
+    frames_are_captured_while_there_is_a_reader();
     a_peer_is_known_until_it_falls_silent();
     a_path_is_kept_for_its_peer_alone();
     the_newest_peers_are_kept();
