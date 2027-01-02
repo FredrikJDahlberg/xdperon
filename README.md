@@ -77,7 +77,8 @@ Azure's choice, and can change when it is stopped and started again.
 The eBPF program is `core/bpf/xdperon.bpf.c`. It is built into the binaries, and loaded and attached to the interface's
 XDP hook with libbpf when they start. There it runs for each packet that arrives, before the kernel's network stack:
 
-1. A packet that is not a whole IPv4 UDP datagram without IP options goes on to the kernel.
+1. A packet that is not a whole IPv4 UDP datagram without IP options, or is longer than 3,840 bytes, goes on to the
+   kernel.
 2. So does one whose destination address and port are not in the map `endpoints`.
 3. The rest are counted and redirected to the AF_XDP socket of the queue they arrived on, or go on to the kernel when
    that queue has none. The payload is in memory that the process shares with the interface: with zero-copy the network
@@ -133,6 +134,7 @@ sudo build/xdperon-ping ping --interface ens5 --transport xdp --peer 10.0.0.12 -
 - **`--copy off`** refuses to run without zero-copy. The first line printed says which mode was bound.
 - **`--address-interface NAME`** is for a network card whose packets belong to another interface, which has the IP
   address, such as a port of a bridge. `--interface` is then the card, where the program is attached, and this the other.
+  An address on a VLAN of the card is refused: AF_XDP would send without the tag.
 - `build/xdperon-ping --help` lists the rest.
 
 The two sides are independent, so `udp` on one and `xdp` on the other works too.
@@ -164,7 +166,7 @@ sudo build/datagrams ens5 40201 10.0.0.12 40200 "a text"   # on the other host
   `ALL_QUEUES`, and sends on the first.
 - **The caller finds MAC addresses**, with `resolve_mac` or by learning them from what arrives, as `core/peers.h` does.
 - **A payload that does not fit the interface's MTU is refused.** `xsk_max_payload` gives the most, from the MTU at the
-  time of opening.
+  time of opening, 3,798 bytes at the most. A smaller MTU further on is for the caller to know.
 - **The library prints nothing** but in `report`. `xsk_error` says why something failed, and `xsk_description` what was
   opened. libbpf's own messages go where the program sends them.
 - **It does not reserve ports.** The kernel may give the same one to another program.
@@ -217,11 +219,15 @@ The network thread writes them. The sent and received ones are exact at any mome
 second's update costs the thread a few microseconds.
 
 - **Every channel also has its UDP socket.** It reserves the port, and carries what AF_XDP does not: other interfaces,
-  loopback, multicast, IPv6, datagrams larger than the MTU, and channels that ask for media timestamps. Such channels
-  work all the same, only slower: see below for how a client can tell.
+  loopback, multicast, IPv6, datagrams larger than the MTU or than 3,400 bytes, and channels that ask for media
+  timestamps. Such channels work all the same, only slower: see below for how a client can tell.
 - **Peers' MAC addresses are learned from what they send.** The first datagrams to a peer go through the kernel, which
   resolves the address, and so do those to a peer not heard for two seconds. This also covers gateways and a peer that
   moves to another host.
+- **A smaller MTU on the way is respected.** Once a router says that a datagram was too long, the kernel splits such to
+  that peer from then on, as over UDP, and AF_XDP still carries the shorter ones. The driver looks at the route once a
+  second for each peer, so those sent before it does are lost, and Aeron sends them again. That happens anew when the
+  kernel forgets the path's MTU, after 10 minutes by default. A smaller `AERON_MTU_LENGTH` avoids it, and is faster.
 - **The driver must be of the release that the library was built for**, as its structures are compiled in. Another is
   refused at the start, by its version number: a changed Aeron with the same number is not noticed.
 - **The sender and receiver must share a thread**, as they share the AF_XDP sockets. The threading mode `DEDICATED` is

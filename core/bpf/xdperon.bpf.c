@@ -3,7 +3,7 @@
 // version 2 of the GNU General Public License, at your choice.
 //
 // Redirects UDP datagrams for registered addresses to the AF_XDP socket of the queue they arrived on. Everything else,
-// and anything arriving on a queue without a socket, goes on to the kernel.
+// anything arriving on a queue without a socket, and what is too long for a frame of it, goes on to the kernel.
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/in.h>
@@ -15,6 +15,7 @@
 
 #define MAX_QUEUES 256
 #define IP_FRAGMENT_MASK 0x3fff // more-fragments and the offset
+#define MAX_FRAME 3840          // what a 4,096-byte frame has room for after the kernel's headroom: see xsk.c
 
 struct
 {
@@ -68,7 +69,8 @@ int xdperon(struct xdp_md* ctx)
     const struct iphdr* ip = (const void*)(eth + 1);
     const struct udphdr* udp = (const void*)(ip + 1);
     if ((const void*)(udp + 1) > end || eth->h_proto != bpf_htons(ETH_P_IP) || ip->version != 4 || ip->ihl != 5 ||
-        ip->protocol != IPPROTO_UDP || (ip->frag_off & bpf_htons(IP_FRAGMENT_MASK)) != 0)
+        ip->protocol != IPPROTO_UDP || (ip->frag_off & bpf_htons(IP_FRAGMENT_MASK)) != 0 ||
+        data + MAX_FRAME < end) // without CAP_PERFMON the kernel refuses to subtract them
     {
         return XDP_PASS;
     }

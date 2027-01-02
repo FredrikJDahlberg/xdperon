@@ -24,19 +24,22 @@ void peers_heard(struct peers* peers, uint32_t ip, const uint8_t* mac, int64_t n
             chosen = &set[way];
         }
     }
-    chosen->ip = ip;
+    if (chosen->ip != ip)
+    {
+        *chosen = (struct peer){ .ip = ip };
+    }
     memcpy(chosen->mac, mac, PACKET_MAC_LENGTH);
     chosen->heard_ms = now_ms;
 }
 
-const uint8_t* peers_find(const struct peers* peers, uint32_t ip, int64_t now_ms)
+struct peer* peers_find(struct peers* peers, uint32_t ip, int64_t now_ms)
 {
-    const struct peer* set = peers->entries[set_of(ip)];
+    struct peer* set = peers->entries[set_of(ip)];
     for (int way = 0; way < PEER_WAYS; ++way)
     {
         if (set[way].ip == ip)
         {
-            return now_ms - set[way].heard_ms <= PEER_LIFETIME_MS ? set[way].mac : NULL;
+            return now_ms - set[way].heard_ms <= PEER_LIFETIME_MS ? &set[way] : NULL;
         }
     }
     return NULL;

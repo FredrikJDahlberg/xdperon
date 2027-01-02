@@ -363,6 +363,11 @@ static struct arguments parse_arguments(int argc, char** argv)
     {
         fail("cannot read the IPv4 address of %s: %s", arguments.address_interface, strerror(errno));
     }
+    if (arguments.xdp && is_behind_vlan(arguments.address_interface, arguments.transport.interface))
+    {
+        fail("%s is on a VLAN, whose tags AF_XDP on %s cannot carry", arguments.address_interface,
+             arguments.transport.interface);
+    }
     return arguments;
 }
 

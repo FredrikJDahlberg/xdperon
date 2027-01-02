@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "aeron_driver_context.h"
 #include "aeron_driver_version.h"
@@ -33,6 +34,10 @@ enum
 {
     SOCKET_ACTIVE_MS = 1000, // well above the 100 to 200 ms between Aeron's heartbeats and status messages
     COUNT_INTERVAL_MS = 1000,
+    PATH_INTERVAL_MS = 1000, // between looks at the MTU of the route to a peer
+    ANY_PATH_PAYLOAD = 548,  // fits every path, so it needs no look: 576 bytes, less the headers
+    DISCARD_PORT = 9,
+    IP_AND_UDP_LENGTH = 28,
     MOST_NOTICES = 100,      // of channels left to the kernel, as a driver may open them without end
     FIRST_FREE_TYPE = 1000,  // of counters: Aeron keeps those below
     MAX_FRAME_PAYLOAD = 3400 // what fits a 4,096-byte frame with the kernel's headroom, and Aeron's MTU lengths
@@ -104,6 +109,7 @@ static struct
     int users;
     uint32_t ip; // network byte order
     size_t max_payload;
+    int route; // a socket to ask the kernel for routes with; nothing is sent from it
     struct owner owners[2];
     int64_t now_ms;
     bool sockets_due;
@@ -193,6 +199,52 @@ static bool is_same_release(void)
     return false;
 }
 
+static int open_route_socket(void)
+{
+    const struct sockaddr_in local = { .sin_family = AF_INET, .sin_addr.s_addr = engine.ip };
+    const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0 || bind(fd, (const struct sockaddr*)&local, sizeof(local)) < 0)
+    {
+        AERON_SET_ERR(errno, "%s", "cannot open a socket to look routes up with");
+        if (fd >= 0)
+        {
+            close(fd);
+        }
+        return -1;
+    }
+    return fd;
+}
+
+// The longest payload that the route to an address takes, by what the kernel knows, or 0 without a route. A router that
+// had to drop one of our datagrams tells the kernel, which believes it: the channel's own socket has the source port.
+// Connecting looks the route up again, and sends nothing.
+static size_t find_path_payload(uint32_t ip)
+{
+    const struct sockaddr_in peer = { .sin_family = AF_INET, .sin_addr.s_addr = ip, .sin_port = htons(DISCARD_PORT) };
+    int mtu = 0;
+    socklen_t length = sizeof(mtu);
+    if (connect(engine.route, (const struct sockaddr*)&peer, sizeof(peer)) < 0 ||
+        getsockopt(engine.route, IPPROTO_IP, IP_MTU, &mtu, &length) < 0 || mtu < IP_AND_UDP_LENGTH)
+    {
+        return 0;
+    }
+    return (size_t)(mtu - IP_AND_UDP_LENGTH);
+}
+
+static bool fits_path(struct peer* peer, size_t length)
+{
+    if (length <= ANY_PATH_PAYLOAD)
+    {
+        return true;
+    }
+    if (engine.now_ms >= peer->path_due_ms)
+    {
+        peer->path_payload = find_path_payload(peer->ip);
+        peer->path_due_ms = engine.now_ms + PATH_INTERVAL_MS;
+    }
+    return length <= peer->path_payload;
+}
+
 static int open_engine(aeron_driver_context_t* context)
 {
     const char* interface = getenv("XDPERON_INTERFACE");
@@ -246,6 +298,12 @@ static int open_engine(aeron_driver_context_t* context)
         return -1;
     }
 
+    if (is_behind_vlan(address_interface, interface))
+    {
+        AERON_SET_ERR(EINVAL, "%s is on a VLAN, whose tags AF_XDP on %s cannot carry", address_interface, interface);
+        return -1;
+    }
+
     memset(&engine, 0, sizeof(engine));
     engine.ip = options.local_ip;
     engine.now_ms = coarse_ms();
@@ -259,8 +317,13 @@ static int open_engine(aeron_driver_context_t* context)
     }
     const size_t fits = xsk_max_payload(engine.xsk);
     engine.max_payload = fits < MAX_FRAME_PAYLOAD ? fits : MAX_FRAME_PAYLOAD;
-    if (allocate_counters(context->counters_manager) < 0)
+    engine.route = open_route_socket();
+    if (engine.route < 0 || allocate_counters(context->counters_manager) < 0)
     {
+        if (engine.route >= 0)
+        {
+            close(engine.route);
+        }
         engine.xsk->close(engine.xsk);
         engine.xsk = NULL;
         return -1;
@@ -282,6 +345,7 @@ static void close_engine(void)
         engine.xsk->report(engine.xsk);
         fflush(stdout);
     }
+    close(engine.route);
     engine.xsk->close(engine.xsk);
     engine.xsk = NULL;
 }
@@ -649,17 +713,17 @@ static int channel_send(aeron_udp_channel_data_paths_t* data_paths, aeron_udp_ch
     const struct channel* channel = transport->bindings_clientd;
     const struct sockaddr_in* to =
         (const struct sockaddr_in*)(transport->connected_address ? transport->connected_address : address);
-    const uint8_t* mac = channel && channel->on_xdp && to->sin_family == AF_INET
-                             ? peers_find(&engine.peers, to->sin_addr.s_addr, engine.now_ms)
-                             : NULL;
-    for (size_t i = 0; mac && i < count; ++i)
+    struct peer* peer = channel && channel->on_xdp && to->sin_family == AF_INET
+                            ? peers_find(&engine.peers, to->sin_addr.s_addr, engine.now_ms)
+                            : NULL;
+    for (size_t i = 0; peer && i < count; ++i)
     {
-        if (messages[i].iov_len > engine.max_payload) // the kernel's to split
+        if (messages[i].iov_len > engine.max_payload || !fits_path(peer, messages[i].iov_len)) // the kernel's to split
         {
-            mac = NULL;
+            peer = NULL;
         }
     }
-    if (!mac)
+    if (!peer)
     {
         const int sent = aeron_udp_channel_transport_send(data_paths, transport, address, messages, count, bytes);
         if (channel && sent > 0)
@@ -675,7 +739,7 @@ static int channel_send(aeron_udp_channel_data_paths_t* data_paths, aeron_udp_ch
         return 0;
     }
     struct packet_address destination = { .ip = to->sin_addr.s_addr, .port = to->sin_port };
-    memcpy(destination.mac, mac, PACKET_MAC_LENGTH);
+    memcpy(destination.mac, peer->mac, PACKET_MAC_LENGTH);
     size_t sent = 0;
     while (sent < count && xsk_queue(engine.xsk, channel->port, &destination, messages[sent].iov_base,
                                      messages[sent].iov_len))

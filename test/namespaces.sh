@@ -95,6 +95,22 @@ done
 ip -n xdperon-a addr add 10.99.0.1/24 dev veth-a
 ip -n xdperon-b addr add 10.99.0.2/24 dev veth-b
 
+# One on a VLAN is refused, also below a bridge: AF_XDP would answer without the tag.
+ip -n xdperon-b link add link veth-b name tagged type vlan id 100
+ip -n xdperon-b link add over type bridge
+ip -n xdperon-b addr add 10.96.0.2/24 dev tagged
+for holder in tagged over; do
+    if ip netns exec xdperon-b timeout 5 "${PING}" pong --interface veth-b --transport xdp \
+        --address-interface "${holder}" >"${OUT}/vlan" 2>&1 || ! grep -q "${holder} is on a VLAN" "${OUT}/vlan"; then
+        fail "an address on a VLAN was not refused: ${holder}"
+    fi
+    ip -n xdperon-b addr flush dev tagged
+    ip -n xdperon-b link set tagged master over
+    ip -n xdperon-b addr replace 10.96.0.2/24 dev over
+done
+ip -n xdperon-b link del over
+ip -n xdperon-b link del tagged
+
 if ip netns exec xdperon-b timeout 5 "${PING}" pong --interface veth-b --transport xdp --generic-xdp --copy off \
     >"${OUT}/both" 2>&1 || ! grep -q "generic XDP always copies" "${OUT}/both"; then
     fail "generic XDP with zero-copy was not refused"

@@ -145,10 +145,30 @@ static void a_peer_is_known_until_it_falls_silent(void)
     const uint8_t second[PACKET_MAC_LENGTH] = { 2, 0, 0, 0, 0, 2 };
     CHECK(!peers_find(&peers, 7, 0));
     peers_heard(&peers, 7, first, 100);
-    CHECK(memcmp(peers_find(&peers, 7, 100 + PEER_LIFETIME_MS), first, PACKET_MAC_LENGTH) == 0);
+    CHECK(memcmp(peers_find(&peers, 7, 100 + PEER_LIFETIME_MS)->mac, first, PACKET_MAC_LENGTH) == 0);
     CHECK(!peers_find(&peers, 7, 101 + PEER_LIFETIME_MS));
     peers_heard(&peers, 7, second, 5000);
-    CHECK(memcmp(peers_find(&peers, 7, 5000), second, PACKET_MAC_LENGTH) == 0);
+    CHECK(memcmp(peers_find(&peers, 7, 5000)->mac, second, PACKET_MAC_LENGTH) == 0);
+}
+
+static void a_path_is_kept_for_its_peer_alone(void)
+{
+    static struct peers peers;
+    const uint8_t mac[PACKET_MAC_LENGTH] = { 2 };
+    peers_heard(&peers, 1, mac, 1);
+    peers_find(&peers, 1, 1)->path_payload = 1372;
+    peers_find(&peers, 1, 1)->path_due_ms = 1001;
+    peers_heard(&peers, 1, mac, 2);
+    CHECK(peers_find(&peers, 1, 2)->path_payload == 1372 && peers_find(&peers, 1, 2)->path_due_ms == 1001);
+    // Many more than there is room for, so that every place is taken over.
+    for (uint32_t ip = 2; ip <= 4 * PEER_SETS * PEER_WAYS; ++ip)
+    {
+        peers_heard(&peers, ip, mac, ip);
+        struct peer* peer = peers_find(&peers, ip, ip);
+        CHECK(peer->path_payload == 0 && peer->path_due_ms == 0);
+        peer->path_payload = 1;
+        peer->path_due_ms = 1;
+    }
 }
 
 static void the_newest_peers_are_kept(void)
@@ -166,6 +186,7 @@ static void the_newest_peers_are_kept(void)
 int main(void)
 {
     a_peer_is_known_until_it_falls_silent();
+    a_path_is_kept_for_its_peer_alone();
     the_newest_peers_are_kept();
     headers_round_trip(24);
     headers_round_trip(101);
