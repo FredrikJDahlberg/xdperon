@@ -22,7 +22,9 @@ Measured on EC2 on 29 December 2026, between c6in.8xlarge in one placement group
 driver 3.0.0 with zero-copy, and no interrupt delay. UDP is at its best settings, with busy polling where that helped.
 Latencies are p50 / p99 in µs. No message was lost at a rate shown. How it was measured, and everything else that was
 tried, is in [`doc/measurements.md`](doc/measurements.md). xdperon did not verify the checksums of what it received
-then, as it does now; a comparison on 30 December found no cost.
+then, as it does now; a comparison on 30 December found no cost. The latest version was
+[compared with the one before](doc/measurements.md#aeron-after-the-changes-of-2-january) on 2 January 2027: at 100k
+messages a second its p50 was 0.2 µs higher, and the highest rate that it held was about 2 % lower.
 
 **Aeron**, a round trip between two clients on two hosts:
 
@@ -32,7 +34,7 @@ then, as it does now; a comparison on 30 December found no cost.
 | 100k | 24 / 33 | **19 / 29** |
 | 400k | 29 / 42 | **22 / 32** |
 | 800k | 48 / 106 | **24 / 36** |
-| Highest rate held | 800k to 1.2M | **5.4M**, on 30 December |
+| Highest rate held | 800k to 1.2M | **4.8M to 5.0M**, on 2 January |
 
 **A three-member Aeron Cluster**, [seqeron](https://github.com/FredrikJDahlberg/seqeron), from when a message was due to
 be sent until the client on the leader's host had it back, replicated:
@@ -250,8 +252,9 @@ errors goes up. A client finds the state by the type 7880 and the registration i
 - **AF_XDP comes back by itself** when its interface was taken away and another of the same name came, or when the XDP
   program was taken off. Until then the kernel carries everything. The driver notices within a second and tries once the
   interface is up with the address that it had. If that fails, the reason is in Aeron's error log, and the driver tries
-  again after 1 s, 2 s and so on up to 64 s, as each attempt can interrupt the interface. An interface that returns with
-  another name or address needs a restart of the driver.
+  again after 1 s, 2 s and so on up to 64 s, as each attempt can interrupt the interface: on EC2
+  for [12 to 44 ms](doc/measurements.md#aeron-after-the-changes-of-2-january). An interface that returns with another
+  name or address needs a restart of the driver.
 - **Damaged datagrams are dropped**, by their IP and UDP checksums, as the kernel would. A counter shows how many.
   A kernel that sends over a virtual link, such as veth, may leave the checksum unfinished, and then all of its
   datagrams are dropped: turn that off at the sender with `ethtool -K <interface> tx off`.
@@ -310,8 +313,9 @@ terminate themselves after 45 minutes; the free network and key around them stay
 settings.
 
 With `AERON` set, `aeron` measures Aeron over each transport, and `contents` compares every byte of its messages in both
-directions and checks the counters. `limit` raises the rate in small steps until Aeron falls behind. `BASE` names an
-older commit to measure beside the present code. A comparison of the two with UDP:
+directions and checks the counters. `limit` raises the rate in small steps until Aeron falls behind, and
+`recover` shows how AF_XDP comes back after it was lost. `BASE` names an older commit to measure beside the present
+code. A comparison of the two with UDP:
 
 ```sh
 export AZ=eu-north-1a BASE=11854b0 AERON="1.54.4 ae882895af221bb397874f70c426fd7d73977399"

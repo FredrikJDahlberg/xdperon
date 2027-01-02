@@ -192,6 +192,46 @@ overflow the card when asked for 3M a second, as its one thread for both ways th
 **Contents.** Every byte of 44 million messages was compared first, as on 30 December. All were right and in order, all
 but one datagram went by AF_XDP, and none was damaged or dropped.
 
+## Aeron, after the changes of 2 January
+
+2 January 2027, two other c6in.8xlarge in eu-north-1a, set up as in the sections above, with one queue. *Before* is
+`cd9d8aa` and *now* is `0a229db`. Between them, xdperon came to respect a smaller MTU on the way, to tell its state, to
+open AF_XDP again when it was lost, to take every port, and to send Aeron's type of service.
+
+**Round trips at 100k messages a second**, in µs, and one stream one way as fast as it goes. Medians of 15 rounds of
+10 s with the range, taking turns as before. No message was lost.
+
+| | p50 | p99 | p99.9 | One stream, messages a second |
+| --- | --- | --- | --- | --- |
+| UDP | 33.5 (33.1–35.8) | 99.0 (70.3–129.9) | 196.9 (155.6–248.8) | 4.92M (4.89–4.98) |
+| AF_XDP, before | 19.1 (18.9–19.8) | 47.0 (30.3–57.4) | 103.4 (58.9–121.5) | 5.98M (5.96–5.99) |
+| AF_XDP, now | 19.3 (19.0–19.9) | 40.9 (29.4–77.2) | 93.1 (65.9–159.7) | 5.97M (5.94–5.99) |
+
+The p50 was 0.2 µs higher, and higher in 10 of the 15 rounds. The p99 and p99.9 differ by less than they do from one
+round to the next.
+
+**The highest rate held**, each way, in steps of 100k and 10 s. Six climbs each, taking turns: before went first in
+three, and now in the others. A rate was held when everything came back with a p99 below 1 ms. The 5.4M of
+30 December was with steps of 3 s, which are easier to hold, so do not compare the two.
+
+| | Held | p50 / p99 at 4.9M, µs | At 5.0M |
+| --- | --- | --- | --- |
+| AF_XDP, before | 5.0M in all six | 57 / 292 | 66 / 426 |
+| AF_XDP, now | 5.0M, 4.9M, 4.8M, 4.9M, 5.0M, 4.9M | 59 / 321 | 69 / 1,333, in the five climbs that came so far |
+
+**It is now a little slower close to its limit**, by about 2 % of the rate. From 4.6M to 5.0M, p50 was 1 to 3 µs higher
+by the medians. The order made no difference. The cause was not looked for.
+
+**Coming back.** The XDP program was taken off six times under a stream of messages of up to 1,000 bytes, three times on
+either host. It was back after 199 to 327 ms, with zero-copy and the same interrupt settings, and every byte of the
+159 million messages was right. The driver looks once a second, so it can take a second longer than that. Each time, the
+interface was interrupted: pings through the kernel, one every 10 ms, went unanswered for 12 to 44 ms at the longest.
+This is what the driver does by itself since these changes; before, AF_XDP stayed lost until it was restarted. An
+interface that is replaced was only tried on virtual links.
+
+**Contents.** Every byte of 44 million messages was compared first, as on 30 December. All were right and in order, all
+but one datagram went by AF_XDP, and none was damaged or dropped.
+
 ## A cluster
 
 A three-member [seqeron](https://github.com/FredrikJDahlberg/seqeron) cluster on Aeron's C driver, a c6in.8xlarge for

@@ -7,6 +7,8 @@
 #   ec2/session.sh aeron    Aeron over each transport: round trips at each rate, then one stream as fast as it goes
 #   ec2/session.sh limit    climbs from a rate in small steps until Aeron falls behind, for each of LIMITS
 #   ec2/session.sh contents compares every byte of Aeron's messages over AF_XDP, both ways; checks the counters
+#   ec2/session.sh recover  takes the XDP program off under a stream, on either host in turn, and shows how long AF_XDP
+#                           is gone, whether the link went down, and how long pings by the kernel went unanswered
 #   ec2/session.sh harness  Adaptive's own echo benchmark over each transport, run by their scripts
 #   ec2/session.sh starts   the same benchmark started afresh many times and run briefly, to find starts that stay slow.
 #                           Samples the counters of both hosts each second, to see where such a start falls behind
@@ -451,6 +453,48 @@ contents_of() { # contents_of <config>
     echo "results: ${file}"
 }
 
+recover() {
+    load_state
+    local file arguments round side host peer failed=
+    file="${WORK}/recover-$(date -u +%Y%m%dT%H%M%SZ).txt"
+    arguments="${PONG_IP} 20140 7000 1 0 1000"
+    echo "# ${TYPE} ${AZ} ${VERSIONS:-}" >"${file}"
+    for round in 1 2 3; do
+        both "aeron-driver aeron-xdp" >>"${file}" 2>&1 || die "no driver: see ${file}"
+        on "${PONG_HOST}" "sudo xdperon/ec2/host.sh aeron-content check ${arguments}" >"${WORK}/checker" 2>&1 &
+        local checker=$!
+        on "${PING_HOST}" "sudo xdperon/ec2/host.sh aeron-content send ${arguments}" >"${WORK}/sender" 2>&1 &
+        local sender=$!
+        sleep 3
+        for side in receiver sender; do
+            host="${PONG_HOST}" peer="${PONG_IP}"
+            [[ "${side}" == receiver ]] || host="${PING_HOST}" peer="${PING_IP}"
+            echo "== ${round} ${side}" >>"${file}"
+            # From the other host, every 10 ms. ssh shares the interface, so it has an end of its own.
+            on "$([[ "${side}" == receiver ]] && echo "${PING_HOST}" || echo "${PONG_HOST}")" \
+                "sudo ping -n -D -i 0.01 -w 14 ${peer}" >"${WORK}/pings" 2>&1 &
+            local pings=$!
+            sleep 1
+            on "${host}" "sudo ${ALLOW_COPY:+XDPERON_COPY=auto} xdperon/ec2/host.sh aeron-recover" \
+                >"${WORK}/recovery" 2>&1 || failed=1
+            wait "${pings}" || true
+            cat "${WORK}/recovery" >>"${file}"
+            echo "${round}/3 ${side}: $(grep '^recovery' "${WORK}/recovery" || tail -n 1 "${WORK}/recovery")," \
+                "longest time without a ping $(awk '/bytes from/ {gsub(/[][]/, "", $1)
+                    if (last && $1 - last > most) most = $1 - last; last = $1} END {printf "%d", most * 1000}' \
+                    "${WORK}/pings") ms" | tee -a "${file}"
+        done
+        both aeron-content-stop >>"${file}" 2>&1 || failed=1
+        wait "${checker}" || failed=1
+        wait "${sender}" || failed=1
+        cat "${WORK}/sender" "${WORK}/checker" >>"${file}"
+        echo "${round}/3 stream: $(tail -n 1 "${WORK}/checker")"
+        both aeron-stop >>"${file}" 2>&1 || true
+    done
+    [[ -z "${failed}" ]] || die "recovery failed: see ${file}"
+    echo "results: ${file}"
+}
+
 harness() { # harness [<name of the results>]
     load_state
     [[ -n "${HARNESS_READY:-}" ]] || die "this session has not got the benchmarks: set HARNESS at up"
@@ -565,6 +609,6 @@ down() {
 }
 
 case "${1:-}" in
-    plan | up | run | aeron | limit | contents | harness | starts | ports | down) "$1" ;;
-    *) sed -n '2,36s/^# \{0,1\}//p' "$0" && exit 2 ;;
+    plan | up | run | aeron | limit | contents | recover | harness | starts | ports | down) "$1" ;;
+    *) sed -n '2,38s/^# \{0,1\}//p' "$0" && exit 2 ;;
 esac

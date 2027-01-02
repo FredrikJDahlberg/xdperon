@@ -15,6 +15,8 @@
 #   host.sh aeron-publish <pong's address> <messages> <bytes>
 #   host.sh aeron-content send|check <arguments of test/content.c>
 #   host.sh aeron-counters-check                   prints xdperon's counters; fails if they tell of trouble
+#   host.sh aeron-recover                          takes the XDP program off, and prints how AF_XDP comes back
+#   host.sh aeron-content-stop
 #   host.sh harness-setup <archive>                Adaptive's benchmarks, as built by their deployTar
 #   host.sh harness-key | harness-trust <key>      lets their script on one host reach both by ssh, as root
 #   host.sh harness-prepare <config> [sampled [source port [peer]]]     for the media driver that their script starts
@@ -320,7 +322,7 @@ aeron-content() {
 # On a sound network nearly everything goes by AF_XDP, and nothing is damaged or on another queue.
 aeron-counters-check() {
     sleep 1.5 # some are brought up to date each second
-    "${AERON}/build/binaries/AeronStat" -d "${AERON_DIR}" -w false | awk -F ' - ' '
+    "${AERON}/build/binaries/AeronStat" -d "${AERON_DIR}" -w false | awk -F ' - ' -v copy="${XDPERON_COPY:-}" '
         $2 ~ /^xdperon: / {
             sub(/.*:/, "", $1); gsub(/[^0-9]/, "", $1); count[$2] = $1 + 0; ++shown
             printf "  %14d  %s\n", $1, $2
@@ -334,9 +336,57 @@ aeron-counters-check() {
             }
             if (count["xdperon: datagrams dropped, with a wrong checksum"]) { print "  damaged datagrams"; bad = 1 }
             if (count["xdperon: datagrams on another queue, left to the kernel"]) { print "  another queue"; bad = 1 }
-            if (shown != 11) { print "  " shown + 0 " counters, not 11"; bad = 1 }
+            if (shown != 13) { print "  " shown + 0 " counters, not 13"; bad = 1 }
+            state = count["xdperon: AF_XDP is lost 0, down 1, copying 2, zero-copy 3"]
+            if (state != 3 && !(copy && state == 2)) { print "  state " state; bad = 1 }
             exit bad
         }'
+}
+
+aeron-content-stop() {
+    pkill -INT -x content
+}
+
+counter() { # counter <its label>
+    "${AERON}/build/binaries/AeronStat" -d "${AERON_DIR}" -w false |
+        awk -F ' - ' -v label="$1" '$2 == label {sub(/.*:/, "", $1); gsub(/[^0-9]/, "", $1); print $1}'
+}
+
+milliseconds() {
+    echo $(($(date +%s%N) / 1000000))
+}
+
+# Run while a stream arrives here. The driver looks at the state once a second, which is part of the times.
+aeron-recover() {
+    local received="xdperon: datagrams received by AF_XDP" start before changes reopened= state= now=
+    [[ -x build/detach ]] || gcc -O2 -Wall -Wextra -Werror -o build/detach ec2/detach.c -lbpf
+    changes="$(<"/sys/class/net/${INTERFACE}/carrier_changes")"
+    echo "settings before: $(settings)"
+    start="$(milliseconds)"
+    build/detach "${INTERFACE}"
+    while (($(milliseconds) - start < 30000)); do
+        if ip link show dev "${INTERFACE}" | grep -q 'prog/xdp'; then
+            reopened=$(($(milliseconds) - start))
+            break
+        fi
+        sleep 0.01
+    done
+    [[ -n "${reopened}" ]] || {
+        echo "the XDP program did not come back"
+        return 1
+    }
+    sleep 1.5 # until the driver has told the state
+    before="$(counter "${received}")"
+    while (($(milliseconds) - start < 30000)); do
+        now="$(counter "${received}")"
+        ((now < before + 1000)) || break
+        sleep 0.1
+    done
+    state="$(counter "xdperon: AF_XDP is lost 0, down 1, copying 2, zero-copy 3")"
+    echo "recovery: XDP program back after ${reopened} ms, state ${state}, link changes" \
+        "$(($(<"/sys/class/net/${INTERFACE}/carrier_changes") - changes)), datagrams by AF_XDP since $((now - before))"
+    echo "settings after: $(settings)"
+    ((now >= before + 1000 && state >= 2)) && [[ "${state}" == 3 || -n "${XDPERON_COPY:-}" ]]
 }
 
 # The driver's counters that explain a slow run.
@@ -555,8 +605,8 @@ command="$1"
 shift
 case "${command}" in
     aeron-setup | aeron-driver | aeron-pong | aeron-ping | aeron-subscribe | aeron-publish | aeron-content | \
-        aeron-counters-check | aeron-stop | harness-setup | harness-key | harness-trust | harness-prepare | \
-        harness-settle | harness-log | harness-samples | harness-ports | harness)
+        aeron-counters-check | aeron-recover | aeron-content-stop | aeron-stop | harness-setup | \
+        harness-key | harness-trust | harness-prepare | harness-settle | harness-log | harness-samples | harness-ports | harness)
         "${command}" "$@"
         ;;
     driver | setup | transport | ping | pong | stop | describe) "${command}" "$@" ;;
