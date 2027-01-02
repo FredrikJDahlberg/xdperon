@@ -720,7 +720,13 @@ bond() {
     local stream=(10.98.0.2 20150 5000 1 0 1000) sender checker port other before by_kernel
     start_driver a xdp
     start_driver b xdp XDPERON_INTERFACE=bond0
-    (($(grep -cE "^xsk: veth-[bc] queue .*, native XDP" "${OUT}/driver-b") == 2)) || fail "bond: not open on both ports"
+    local opened=0
+    for _ in $(seq 50); do
+        opened="$(grep -cE "^xsk: veth-[bc] queue .*, native XDP" "${OUT}/driver-b" || true)"
+        ((opened < 2)) || break
+        sleep 0.1
+    done
+    ((opened == 2)) || fail "bond: not open on both ports"
     (in_space a "${CONTENT}" send "${stream[@]}") >"${OUT}/sender" 2>&1 &
     sender=$!
     (in_space b "${CONTENT}" check "${stream[@]}") >"${OUT}/checker" 2>&1 &
