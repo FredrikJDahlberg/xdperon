@@ -230,6 +230,10 @@ errors goes up. A client finds the state by the type 7880 and the registration i
 - **Peers' MAC addresses are learned from what they send.** The first datagrams to a peer go through the kernel, which
   resolves the address, and so do those to a peer not heard for two seconds. This also covers gateways and a peer that
   moves to another host.
+- **The network must be trusted.** Whatever arrives at an open port is believed about its sender, so one datagram with a
+  forged source address sends that peer's traffic to another MAC address, until the peer is next heard or for two
+  seconds. Static ARP entries do not prevent it, as AF_XDP does not use them. Keep the ports out of reach of hosts that
+  you do not trust.
 - **A smaller MTU on the way is respected.** Once a router says that a datagram was too long, the kernel splits such to
   that peer from then on, as over UDP, and AF_XDP still carries the shorter ones. The driver looks at the route once a
   second for each peer, so those sent before it does are lost, and Aeron sends them again. That happens anew when the
