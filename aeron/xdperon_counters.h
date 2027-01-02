@@ -22,6 +22,17 @@ enum
 };
 #define XDPERON_LABEL "xdperon: "
 
+// The registration id of the counter that tells whether AF_XDP works, and its values. At XDPERON_LOST the kernel
+// carries everything until the driver is started again.
+#define XDPERON_STATE_ID 11
+enum xdperon_state
+{
+    XDPERON_LOST = 0, // the interface is gone, or the XDP program was taken off it
+    XDPERON_DOWN = 1, // the interface is down
+    XDPERON_COPYING = 2,
+    XDPERON_ZERO_COPY = 3
+};
+
 enum xdperon_reason
 {
     XDPERON_IPV6 = 1,

@@ -73,10 +73,20 @@ void xsk_flush(struct transport* self);
 // Whether that many datagrams can be queued now, for a caller that must queue all of them or none.
 bool xsk_has_room(struct transport* self, uint32_t count);
 
-// Totals since the socket was opened. The first two cost nothing to read, the strays a system call, what the kernel
-// dropped one for each queue, and what the interface dropped three.
+enum xsk_state
+{
+    XSK_LOST,      // the interface is gone, or the XDP program was taken off it: only opening anew helps
+    XSK_DOWN,      // the interface is down, and AF_XDP goes on when it is up again
+    XSK_COPYING,   // works, without zero-copy
+    XSK_ZERO_COPY  // works
+};
+
+// The state, and totals since the socket was opened. The strays and what the kernel dropped for each queue take a
+// system call each to read, the state two, and what the interface dropped three. The others cost nothing.
 struct xsk_counts
 {
+    enum xsk_state state;   // now
+    uint64_t wake_failures; // times that the kernel refused to send what was queued, other than for being busy
     uint64_t damaged; // received with a wrong checksum
     uint64_t full;    // times that there were too few send buffers
     uint64_t dropped; // by the kernel, on their way to the socket; with zero-copy the interface drops them instead

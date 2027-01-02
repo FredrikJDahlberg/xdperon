@@ -94,6 +94,8 @@ struct xsk_transport
     uint64_t* per_cpu; // room to read a map's value for each CPU
     int cpus;
     int link;
+    int flags; // the interface's, an open file, or -1
+    bool zero_copy; // on all queues
     bool busy_poll;
     struct queue queues[XSK_MAX_QUEUES];
     uint32_t queue_count;
@@ -340,7 +342,30 @@ static uint64_t read_interface_drops(const struct xsk_transport* self)
     return total;
 }
 
-static void open_interface_drops(struct xsk_transport* self, const char* interface)
+// The kernel detaches the link when the interface goes, and it stays so if one of the same name comes. A question that
+// fails is no sign of trouble.
+static enum xsk_state read_state(const struct xsk_transport* self)
+{
+    struct bpf_link_info link = { 0 };
+    uint32_t length = sizeof(link);
+    if (bpf_obj_get_info_by_fd(self->link, &link, &length) == 0 && link.xdp.ifindex == 0)
+    {
+        return XSK_LOST;
+    }
+    char text[32];
+    const ssize_t read = self->flags < 0 ? -1 : pread(self->flags, text, sizeof(text) - 1, 0);
+    if (read > 0)
+    {
+        text[read] = '\0';
+        if (!(strtoul(text, NULL, 16) & IFF_UP))
+        {
+            return XSK_DOWN;
+        }
+    }
+    return self->zero_copy ? XSK_ZERO_COPY : XSK_COPYING;
+}
+
+static void open_interface_files(struct xsk_transport* self, const char* interface)
 {
     for (int i = 0; i < DROP_FILES; ++i)
     {
@@ -349,6 +374,9 @@ static void open_interface_drops(struct xsk_transport* self, const char* interfa
         self->drops[i] = open(path, O_RDONLY | O_CLOEXEC);
     }
     self->drops_before = read_interface_drops(self);
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/class/net/%s/flags", interface);
+    self->flags = open(path, O_RDONLY | O_CLOEXEC);
 }
 
 static bool has_queue(const struct xsk_transport* self, uint32_t id)
@@ -367,7 +395,9 @@ void xsk_count(struct transport* base, struct xsk_counts* counts)
 {
     const struct xsk_transport* self = (struct xsk_transport*)base;
     const struct xdp_statistics statistics = read_statistics(self);
-    *counts = (struct xsk_counts){ .damaged = self->damaged,
+    *counts = (struct xsk_counts){ .state = read_state(self),
+                                   .wake_failures = self->wake_failures,
+                                   .damaged = self->damaged,
                                    .full = self->full,
                                    .dropped = statistics.rx_dropped + statistics.rx_ring_full,
                                    .interface_dropped = read_interface_drops(self) - self->drops_before };
@@ -442,6 +472,10 @@ static void xsk_close(struct transport* base)
         {
             close(self->drops[i]);
         }
+    }
+    if (self->flags >= 0)
+    {
+        close(self->flags);
     }
     bpf_object__close(self->program);
     free(self->per_cpu);
@@ -674,7 +708,8 @@ static bool open_sockets(struct xsk_transport* self, const struct transport_opti
         self->free_frames[self->free_count++] = (uint64_t)(RX_FRAMES + i) * FRAME_SIZE;
     }
     self->busy_poll = options->busy_poll_us != 0;
-    open_interface_drops(self, options->interface);
+    self->zero_copy = zero_copy;
+    open_interface_files(self, options->interface);
 
     char last[16] = "";
     if (queues > 1)
@@ -701,6 +736,7 @@ struct transport* xsk_open(const struct transport_options* options)
     }
     self->base = (struct transport){ xsk_poll, xsk_send, xsk_report, xsk_close };
     self->link = -1;
+    self->flags = -1;
     for (int i = 0; i < DROP_FILES; ++i)
     {
         self->drops[i] = -1;

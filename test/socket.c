@@ -193,6 +193,8 @@ static void check_counts(const struct side* side, uint64_t full)
 {
     struct xsk_counts counts;
     xsk_count(side->transport, &counts);
+    CHECK(counts.state == XSK_COPYING && counts.wake_failures == 0, "state %d, %llu failures to send",
+          (int)counts.state, (unsigned long long)counts.wake_failures);
     CHECK(counts.full == full && counts.damaged == 0 && counts.dropped == 0 && counts.strays == 0 &&
               counts.interface_dropped == 0,
           "%llu full, %llu damaged, %llu dropped, %llu strays, %llu by the interface", (unsigned long long)counts.full,

@@ -214,9 +214,15 @@ The driver's counters, which `AeronStat` shows while it runs, include xdperon's 
 | packets dropped by the interface, of any traffic | The same with zero-copy, where the network card drops them; other traffic's count too |
 | datagrams dropped, for a channel just closed | Harmless |
 | times that no send buffer was free | The network card does not keep up |
+| AF_XDP is lost 0, down 1, copying 2, zero-copy 3 | **The one to watch.** At 0 the kernel carries everything until the driver is started again, as when the interface was replaced; at 1 the interface is down |
+| times that the kernel refused to send for AF_XDP | Grows when AF_XDP is lost |
 
 The network thread writes them. The sent and received ones are exact at any moment; the others may be a second old. That
 second's update costs the thread a few microseconds.
+
+When AF_XDP is lost or its interface goes down, Aeron's error log says so too, which `ErrorStat` shows, and its count of
+errors goes up. A client finds the state by the type 7880 and the registration id 11, `XDPERON_STATE_ID` in
+`aeron/xdperon_counters.h`.
 
 - **Every channel also has its UDP socket.** It reserves the port, and carries what AF_XDP does not: other interfaces,
   loopback, multicast, IPv6, datagrams larger than the MTU or than 3,400 bytes, and channels that ask for media

@@ -14,6 +14,7 @@
 #   counters  what AeronStat shows of the transport while the drivers run
 #   queues    every byte compared, while the datagrams arrive on two queues at random
 #   paths     a router with a smaller MTU on the way, and datagrams too long for AF_XDP
+#   health    an interface that goes down, comes back, and is replaced while the driver runs
 #   unbound   round trips from sockets bound to no address, and what they cost in system calls
 set -euo pipefail
 
@@ -542,6 +543,58 @@ set_mtu() {
     ip -n "${NETWORK}" link set bridge mtu "$1"
 }
 
+STATE="AF_XDP is lost 0, down 1, copying 2, zero-copy 3"
+# has_state <value>: driver b's, within the second or so that it takes to notice
+has_state() {
+    local value
+    for _ in $(seq 30); do
+        value="$(shown b "${STATE}")"
+        [[ "${value}" != "$1" ]] || return 0
+        sleep 0.1
+    done
+    fail "health: state ${value:-not shown}, not $1"
+}
+DOWN="the interface of AF_XDP is down"
+LOST="AF_XDP is lost, as" # the counter's label, in the same file, begins like it
+logged() { # <message>
+    grep -qa "xdperon: $1" "/dev/shm/${ID}/b/cnc.dat"
+}
+health() {
+    rm -f "${OUT}"/*
+    start_driver a xdp
+    start_driver b xdp
+    has_state 2 # a virtual link has no zero-copy
+    ! logged "${DOWN}" && ! logged "${LOST}" || fail "health: an error before there is any"
+    ip -n "${B}" link set veth-b down
+    has_state 1
+    logged "${DOWN}" || fail "health: down, and not logged"
+    ip -n "${B}" link set veth-b up
+    has_state 2
+    round_trips "health, up again" 100
+    at_least b 1000 "datagrams received by AF_XDP"
+    ! logged "${LOST}" || fail "health: lost too early"
+
+    # Another of the same name, as when a cloud's host takes its network card away and gives it back.
+    ip -n "${B}" link del veth-b
+    has_state 0
+    logged "${LOST}" || fail "health: lost, and not logged"
+    ip link add veth-b netns "${B}" numrxqueues 2 numtxqueues 2 type veth peer name to-b netns "${NETWORK}" \
+        numrxqueues 1 numtxqueues 2
+    ip netns exec "${NETWORK}" ethtool -L to-b tx 1
+    ip -n "${B}" addr add 10.98.0.2/24 dev veth-b
+    ip -n "${B}" link set veth-b up
+    ip -n "${NETWORK}" link set to-b master bridge up
+    ip netns exec "${B}" ethtool -K veth-b tx off >/dev/null
+    ip -n "${A}" neigh flush dev veth-a
+    sleep 2 # until a has forgotten the old one's MAC address
+    round_trips "health, replaced" 100
+    at_least b 1000 "datagrams received by the kernel"
+    has_state 0
+    stop_driver a
+    stop_driver b
+    printf '%-24s passed\n' "health"
+}
+
 # refused <name> <message> <variables...>
 refused() {
     local name="$1" message="$2"
@@ -622,12 +675,13 @@ run() {
         smaller_mtu
         long_datagrams
         ;;
+    health) health ;;
     unbound) unbound ;;
     *) fail "no test named $1" ;;
     esac
 }
 
-(($#)) || set -- ping stream others contents churn counters queues paths unbound
+(($#)) || set -- ping stream others contents churn counters queues paths health unbound
 for name in "$@"; do
     run "${name}"
 done

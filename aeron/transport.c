@@ -59,6 +59,8 @@ enum counter
     STRAYS,
     INTERFACE_DROPS,
     KERNEL_CHANNELS,
+    STATE,
+    WAKE_FAILURES,
     COUNTERS
 };
 
@@ -74,7 +76,13 @@ static const char* const counter_labels[COUNTERS] = {
     "xdperon: datagrams on another queue, left to the kernel",
     "xdperon: packets dropped by the interface, of any traffic",
     "xdperon: open channels left to the kernel",
+    "xdperon: AF_XDP is lost 0, down 1, copying 2, zero-copy 3",
+    "xdperon: times that the kernel refused to send for AF_XDP",
 };
+_Static_assert(STATE == XDPERON_STATE_ID, "clients find it by this number");
+_Static_assert((int)XDPERON_LOST == (int)XSK_LOST && (int)XDPERON_DOWN == (int)XSK_DOWN &&
+                   (int)XDPERON_COPYING == (int)XSK_COPYING && (int)XDPERON_ZERO_COPY == (int)XSK_ZERO_COPY,
+               "clients know the same states");
 
 // The sender's or the receiver's poller. Either may find the other's datagrams in the ring, so each one's callback is
 // kept from its last poll.
@@ -121,6 +129,9 @@ static struct
     int64_t received; // in this poll, not counted yet
     int64_t count_at_ms;
     volatile int64_t* counters[COUNTERS];
+    enum xsk_state state; // when last looked at
+    aeron_distinct_error_log_t* error_log;
+    volatile int64_t* errors; // the driver's count of them
     uint64_t socket_checks; // of channels that AF_XDP carries
 } engine;
 
@@ -155,10 +166,28 @@ static void add_to(enum counter counter, int64_t more)
     aeron_counter_get_and_add_release(engine.counters[counter], more);
 }
 
+// In the driver's error log, where it is looked for when something is wrong, as well as in the counter.
+static void tell_state(enum xsk_state state)
+{
+    if (state != engine.state && state <= XSK_DOWN)
+    {
+        const char* text = state == XSK_LOST
+                               ? "xdperon: AF_XDP is lost, as its interface is gone or its XDP program was taken off: "
+                                 "the kernel carries everything until the driver is started again"
+                               : "xdperon: the interface of AF_XDP is down";
+        aeron_distinct_error_log_record(engine.error_log, ENETDOWN, text);
+        aeron_counter_get_and_add_release(engine.errors, 1);
+    }
+    engine.state = state;
+    aeron_counter_set_release(engine.counters[STATE], state);
+}
+
 static void count_the_rest(void)
 {
     struct xsk_counts counts;
     xsk_count(engine.xsk, &counts);
+    tell_state(counts.state);
+    aeron_counter_set_release(engine.counters[WAKE_FAILURES], (int64_t)counts.wake_failures);
     aeron_counter_set_release(engine.counters[DAMAGED], (int64_t)counts.damaged);
     aeron_counter_set_release(engine.counters[BUFFERS_FULL], (int64_t)counts.full);
     aeron_counter_set_release(engine.counters[KERNEL_DROPS], (int64_t)counts.dropped);
@@ -309,6 +338,9 @@ static int open_engine(aeron_driver_context_t* context)
     engine.now_ms = coarse_ms();
     engine.report = report;
     engine.counter_type = (int32_t)counter_type;
+    engine.state = XSK_COPYING; // any that works: the first look comes at once
+    engine.error_log = context->error_log;
+    engine.errors = aeron_system_counter_addr(context->system_counters, AERON_SYSTEM_COUNTER_ERRORS);
     engine.xsk = xsk_open(&options);
     if (!engine.xsk)
     {
