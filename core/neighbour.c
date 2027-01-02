@@ -53,6 +53,13 @@ bool is_interface_up(const char* interface)
     return up;
 }
 
+bool is_bond(const char* interface)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/class/net/%s/bonding", interface);
+    return access(path, F_OK) == 0;
+}
+
 static bool is_vlan(const char* interface)
 {
     char path[128];

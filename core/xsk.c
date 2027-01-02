@@ -666,6 +666,12 @@ static bool open_sockets(struct transport* self, const struct transport_options*
     {
         return false;
     }
+    if (is_bond(options->interface))
+    {
+        return failed("%s is a bond, where AF_XDP would lose everything: use its active port, and the bond as the "
+                      "interface with the address",
+                      options->interface);
+    }
     const size_t most = MAX_FRAME - PACKET_HEADER_LENGTH; // or a peer on AF_XDP could not receive it
     self->max_payload = mtu - IP_AND_UDP_LENGTH < most ? mtu - IP_AND_UDP_LENGTH : most;
     uint32_t first = 0;

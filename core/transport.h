@@ -102,6 +102,9 @@ bool find_interface_ip(const char* interface, uint32_t* ip);
 // Whether the interface is there and up.
 bool is_interface_up(const char* interface);
 
+// Whether the interface is a bond. AF_XDP opens on one and then loses all that arrives, which is on its ports' queues.
+bool is_bond(const char* interface);
+
 // Whether address_interface is a VLAN on the interface, or has one in between. AF_XDP cannot carry its datagrams: the
 // network card may take the tag off before the XDP program sees them, and what is sent would have none.
 bool is_behind_vlan(const char* address_interface, const char* interface);
