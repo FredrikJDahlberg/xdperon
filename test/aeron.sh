@@ -15,6 +15,7 @@
 #   queues    every byte compared, while the datagrams arrive on two queues at random
 #   paths     a router with a smaller MTU on the way, and datagrams too long for AF_XDP
 #   health    an interface that goes down, comes back, and is replaced while the driver runs
+#   bond      an active-backup bond that changes from port to port under a stream, and every byte compared
 #   service   the type of service, as a driver's setting and as a channel's
 #   unbound   round trips from sockets bound to no address, and what they cost in system calls
 set -euo pipefail
@@ -89,13 +90,13 @@ start_driver() {
     rm -rf "/dev/shm/${ID:?}/${side}" # a killed driver's would look like the new one's
     # shellcheck disable=SC2206 # DRIVER_ENV is a list
     local settings=(AERON_THREADING_MODE=SHARED_NETWORK AERON_DIR_DELETE_ON_START=true
-        AERON_DIR_DELETE_ON_SHUTDOWN=true AERON_TERM_BUFFER_SPARSE_FILE=true ${DRIVER_ENV:-} "$@")
+        AERON_DIR_DELETE_ON_SHUTDOWN=true AERON_TERM_BUFFER_SPARSE_FILE=true ${DRIVER_ENV:-})
     if [[ "${kind}" == xdp ]]; then
         settings+=("AERON_DRIVER_DYNAMIC_LIBRARIES=${LIBRARY}"
             AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_MEDIA=xdperon_transport
             "XDPERON_INTERFACE=veth-${side}" XDPERON_REPORT=1)
     fi
-    (in_space "${side}" "${settings[@]}" "${BINARIES}/aeronmd") >"${OUT}/driver-${side}" 2>&1 &
+    (in_space "${side}" "${settings[@]}" "$@" "${BINARIES}/aeronmd") >"${OUT}/driver-${side}" 2>&1 &
     DRIVER[${side}]=$!
     for _ in $(seq 100); do
         [[ -s "/dev/shm/${ID}/${side}/cnc.dat" ]] && return
@@ -696,6 +697,108 @@ recovery() {
 }
 
 # refused <name> <message> <variables...>
+# b's interface becomes a port of a bond, beside another, and is an ordinary one again afterwards.
+bond() {
+    rm -f "${OUT}"/*
+    if ! ip -n "${B}" link add bond0 type bond mode active-backup miimon 20 2>/dev/null; then
+        echo "bond                     skipped, as this kernel has none"
+        return
+    fi
+    ip link add veth-c netns "${B}" type veth peer name to-c netns "${NETWORK}"
+    ip netns exec "${B}" ethtool -K veth-c tx off >/dev/null
+    ip -n "${B}" link set veth-b down
+    ip -n "${B}" addr flush dev veth-b
+    ip -n "${B}" link set veth-b master bond0
+    ip -n "${B}" link set veth-c master bond0
+    ip -n "${NETWORK}" link set to-c master bridge up
+    ip -n "${B}" addr add 10.98.0.2/24 dev bond0
+    ip -n "${B}" link set bond0 up
+    ip netns exec "${B}" ethtool -K bond0 tx off >/dev/null
+    ip -n "${A}" neigh flush dev veth-a
+    sleep 1
+
+    local stream=(10.98.0.2 20150 5000 1 0 1000) sender checker port other before by_kernel
+    start_driver a xdp
+    start_driver b xdp XDPERON_INTERFACE=bond0
+    (($(grep -cE "^xsk: veth-[bc] queue .*, native XDP" "${OUT}/driver-b") == 2)) || fail "bond: not open on both ports"
+    (in_space a "${CONTENT}" send "${stream[@]}") >"${OUT}/sender" 2>&1 &
+    sender=$!
+    (in_space b "${CONTENT}" check "${stream[@]}") >"${OUT}/checker" 2>&1 &
+    checker=$!
+    sleep 2
+    at_least b 1000 "datagrams received by AF_XDP"
+    for _ in 1 2 3 4; do
+        port="$(active_port)"
+        other=veth-b
+        [[ "${port}" == veth-c ]] || other=veth-c
+        before="$(shown b "datagrams received by AF_XDP")"
+        by_kernel="$(shown b "datagrams received by the kernel")"
+        ip -n "${NETWORK}" link set "to-${port#veth-}" down
+        sleep 1.5
+        [[ "$(active_port)" == "${other}" ]] || fail "bond: it did not change from ${port}"
+        logged "the bond bond0 uses ${other} now" || fail "bond: changed to ${other}, and not logged"
+        has_state 2
+        at_least b $((before + 1000)) "datagrams received by AF_XDP"
+        (($(shown b "datagrams received by the kernel") - by_kernel < 100)) || fail "bond: the kernel took over"
+        ip -n "${NETWORK}" link set "to-${port#veth-}" up
+        sleep 0.5
+    done
+
+    # Without either
+    ip -n "${NETWORK}" link set to-b down
+    ip -n "${NETWORK}" link set to-c down
+    has_state 1
+    ip -n "${NETWORK}" link set to-c up
+    has_state 2
+    ip -n "${NETWORK}" link set to-b up
+
+    # The card of the port not in use is replaced. AF_XDP is on the new one before the bond comes to use it.
+    sleep 0.5
+    port="$(active_port)"
+    [[ "${port}" == veth-c ]] || fail "bond: it uses ${port}"
+    ip -n "${B}" link del veth-b
+    sleep 1.5
+    logged "AF_XDP is lost on a port that the bond does not use now" || fail "bond: lost, and not logged"
+    has_state 2
+    new_interface
+    ip -n "${B}" addr flush dev veth-b
+    ip -n "${B}" link set veth-b master bond0
+    for _ in $(seq 50); do
+        ! ip -n "${B}" link show veth-b | grep -q prog/xdp || break
+        sleep 0.1
+    done
+    ip -n "${B}" link show veth-b | grep -q prog/xdp || fail "bond: AF_XDP is not on the new card"
+    sleep 1
+    before="$(shown b "datagrams received by AF_XDP")"
+    ip -n "${NETWORK}" link set to-c down
+    sleep 1.5
+    has_state 2
+    at_least b $((before + 1000)) "datagrams received by AF_XDP"
+    kill -INT "${checker}" || fail "bond: the stream ended"
+    wait "${checker}" || fail "bond: the stream"
+    kill -INT "${sender}"
+    wait "${sender}" || fail "bond: the stream's sender"
+    stop_driver a
+    stop_driver b
+
+    ip -n "${B}" link del bond0
+    ip -n "${B}" link add bond0 type bond mode balance-rr
+    (in_space b timeout 5 env AERON_THREADING_MODE=SHARED_NETWORK "AERON_DRIVER_DYNAMIC_LIBRARIES=${LIBRARY}" \
+        ${DRIVER_ENV:-} AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_MEDIA=xdperon_transport XDPERON_INTERFACE=bond0 \
+        XDPERON_ADDRESS_INTERFACE=lo "${BINARIES}/aeronmd") >"${OUT}/refused" 2>&1 || true
+    grep -q "its mode is not active-backup" "${OUT}/refused" || fail "bond: another mode is not refused"
+    ip -n "${B}" link del bond0
+    ip -n "${B}" link del veth-c
+    ip -n "${B}" addr add 10.98.0.2/24 dev veth-b
+    ip -n "${B}" link set veth-b up
+    ip -n "${A}" neigh flush dev veth-a
+    printf '%-24s passed: %s\n' "bond" "$(tail -n 1 "${OUT}/checker")"
+}
+
+active_port() {
+    ip netns exec "${B}" cat /sys/class/net/bond0/bonding/active_slave
+}
+
 refused() {
     local name="$1" message="$2"
     shift 2
@@ -776,13 +879,14 @@ run() {
         long_datagrams
         ;;
     health) health ;;
+    bond) bond ;;
     service) service ;;
     unbound) unbound ;;
     *) fail "no test named $1" ;;
     esac
 }
 
-(($#)) || set -- ping stream others contents churn counters queues paths health service unbound
+(($#)) || set -- ping stream others contents churn counters queues paths health bond service unbound
 for name in "$@"; do
     run "${name}"
 done

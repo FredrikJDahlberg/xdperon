@@ -60,6 +60,38 @@ bool is_bond(const char* interface)
     return access(path, F_OK) == 0;
 }
 
+bool read_bond(const char* bond, const char* setting, char* text, size_t size)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/class/net/%s/bonding/%s", bond, setting);
+    FILE* file = fopen(path, "r");
+    if (!file)
+    {
+        return false;
+    }
+    if (!fgets(text, (int)size, file)) // no port is active, or there are none
+    {
+        *text = '\0';
+    }
+    fclose(file);
+    text[strcspn(text, "\n")] = '\0';
+    return true;
+}
+
+const char* find_bond_fault(const char* bond)
+{
+    char text[64];
+    if (!read_bond(bond, "mode", text, sizeof(text)) || strncmp(text, "active-backup ", 14) != 0)
+    {
+        return "its mode is not active-backup";
+    }
+    if (!read_bond(bond, "fail_over_mac", text, sizeof(text)) || strncmp(text, "follow ", 7) == 0)
+    {
+        return "its fail_over_mac is follow";
+    }
+    return NULL;
+}
+
 static bool is_vlan(const char* interface)
 {
     char path[128];

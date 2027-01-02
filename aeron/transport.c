@@ -12,8 +12,14 @@
 //
 // When AF_XDP is lost, as its interface was replaced, the kernel carries everything, and a thread that is there only
 // then opens it again: see reopen.
+//
+// With an active-backup bond AF_XDP is open on each of its ports from the start, and the one that the bond uses is used
+// here too. Opening it only at a change would take longer, and many network cards restart their link for it: that of
+// the one port that still works.
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sched.h>
@@ -42,6 +48,9 @@ enum
     PATH_INTERVAL_MS = 1000, // between looks at the MTU of the route to a peer
     ANY_PATH_PAYLOAD = 548,  // fits every path, so it needs no look: 576 bytes, less the headers
     LONGEST_PAUSE_S = 64,    // between attempts to open AF_XDP again
+    MOST_OLD_BATCHES = 32,   // which empty a full ring
+    BOND_INTERVAL_MS = 10,   // between looks at which port a bond uses
+    MOST_CARDS = 4,          // the ports of a bond
     DISCARD_PORT = 9,
     IP_AND_UDP_LENGTH = 28,
     MOST_NOTICES = 100,      // of channels left to the kernel, as a driver may open them without end
@@ -118,20 +127,35 @@ struct channel
     pthread_t conductor;
 };
 
-static struct
+// An interface that AF_XDP is opened on: the one named, or a port of the bond that is.
+struct card
 {
-    bool open;
-    // AF_XDP can be used. The network thread's to write. While it is false, xsk is the reopening thread's.
-    bool working;
-    struct transport* xsk; // NULL while there is none. Changed, and used by the conductor, under ports_lock
-    bool ports[65536];     // those that AF_XDP is to receive, under ports_lock
-    struct transport_options options;
-    const char* address_interface;
-    cpu_set_t cores; // that the driver was started on
+    char name[IFNAMSIZ];
+    // NULL while there is none. Changed, and used by the conductor, under ports_lock. The network thread's to use, and
+    // the reopening thread's while it is lost.
+    struct transport* xsk;
+    bool lost; // the network thread's to write
+    bool running; // the reopening thread, which is to be joined
     pthread_t reopening;
     atomic_bool reopened;
     struct xsk_counts earlier; // of the transports before this one
     struct xsk_counts shown;
+};
+
+static struct
+{
+    bool open;
+    struct transport* xsk; // the active card's, or NULL while that cannot be used. The network thread's
+    struct card* active;   // NULL while a bond uses none
+    struct card cards[MOST_CARDS];
+    int card_count;
+    const char* bond; // or NULL
+    int bond_active;  // the bond's file that names the port it uses, or -1
+    int64_t bond_at_ms;
+    bool ports[65536]; // those that AF_XDP is to receive, under ports_lock
+    struct transport_options options; // but for the interface, which is a card's
+    const char* address_interface;
+    cpu_set_t cores; // that the driver was started on
     int users;
     uint32_t ip; // network byte order
     size_t max_payload;
@@ -209,18 +233,30 @@ static void tell_state(enum xsk_state state)
     aeron_counter_set_release(engine.counters[STATE], state);
 }
 
+static void add_counts(struct xsk_counts* sum, const struct xsk_counts* more)
+{
+    sum->wake_failures += more->wake_failures;
+    sum->damaged += more->damaged;
+    sum->full += more->full;
+    sum->dropped += more->dropped;
+    sum->strays += more->strays;
+    sum->interface_dropped += more->interface_dropped;
+}
+
 static void count_the_rest(void)
 {
-    struct xsk_counts counts;
-    xsk_count(engine.xsk, &counts);
-    counts.wake_failures += engine.earlier.wake_failures;
-    counts.damaged += engine.earlier.damaged;
-    counts.full += engine.earlier.full;
-    counts.dropped += engine.earlier.dropped;
-    counts.strays += engine.earlier.strays;
-    counts.interface_dropped += engine.earlier.interface_dropped;
-    engine.shown = counts;
-    tell_state(counts.state);
+    struct xsk_counts counts = { 0 };
+    for (int i = 0; i < engine.card_count; ++i)
+    {
+        struct card* card = &engine.cards[i];
+        if (!card->lost)
+        {
+            xsk_count(card->xsk, &card->shown);
+            add_counts(&card->shown, &card->earlier);
+        }
+        add_counts(&counts, &card->shown);
+    }
+    tell_state(engine.active ? engine.active->shown.state : XSK_DOWN);
     aeron_counter_set_release(engine.counters[WAKE_FAILURES], (int64_t)counts.wake_failures);
     aeron_counter_set_release(engine.counters[DAMAGED], (int64_t)counts.damaged);
     aeron_counter_set_release(engine.counters[BUFFERS_FULL], (int64_t)counts.full);
@@ -308,11 +344,228 @@ static bool fits_path(struct peer* peer, size_t length)
     return length <= peer->path_payload;
 }
 
-static void use_xsk(void)
+static void use_card(struct card* card)
 {
-    const size_t fits = xsk_max_payload(engine.xsk);
-    engine.max_payload = fits < MAX_FRAME_PAYLOAD ? fits : MAX_FRAME_PAYLOAD;
-    engine.working = true;
+    engine.active = card;
+    engine.xsk = card && !card->lost ? card->xsk : NULL;
+    if (engine.xsk)
+    {
+        const size_t fits = xsk_max_payload(engine.xsk);
+        engine.max_payload = fits < MAX_FRAME_PAYLOAD ? fits : MAX_FRAME_PAYLOAD;
+    }
+    engine.count_at_ms = 0;
+}
+
+static struct transport* open_card(const struct card* card)
+{
+    struct transport_options options = engine.options;
+    options.interface = card->name;
+    return xsk_open(&options);
+}
+
+// The card that the bond uses now, or NULL. The file is kept open, as it is read often.
+static struct card* find_active_card(void)
+{
+    if (!engine.bond)
+    {
+        return &engine.cards[0];
+    }
+    if (engine.bond_active < 0)
+    {
+        char path[128];
+        snprintf(path, sizeof(path), "/sys/class/net/%s/bonding/active_slave", engine.bond);
+        engine.bond_active = open(path, O_RDONLY | O_CLOEXEC);
+    }
+    char name[IFNAMSIZ + 1] = "";
+    if (engine.bond_active < 0 || pread(engine.bond_active, name, sizeof(name) - 1, 0) < 0)
+    {
+        if (engine.bond_active >= 0) // the bond was removed, and there may be another of its name
+        {
+            close(engine.bond_active);
+            engine.bond_active = -1;
+        }
+        return NULL;
+    }
+    name[strcspn(name, "\n")] = '\0';
+    for (int i = 0; i < engine.card_count; ++i)
+    {
+        if (strcmp(engine.cards[i].name, name) == 0)
+        {
+            return &engine.cards[i];
+        }
+    }
+    return NULL;
+}
+
+// Returns true when it is to stop.
+static bool pause_reopening(time_t seconds)
+{
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += seconds;
+    pthread_mutex_lock(&stop_lock);
+    while (!stop_reopening && pthread_cond_timedwait(&stop_changed, &stop_lock, &until) == 0)
+    {
+    }
+    const bool stop = stop_reopening;
+    pthread_mutex_unlock(&stop_lock);
+    return stop;
+}
+
+// With the address that the channels are bound to, or AF_XDP would receive nothing for them.
+static bool is_card_back(const struct card* card)
+{
+    uint32_t ip;
+    return is_interface_up(card->name) && find_interface_ip(engine.address_interface, &ip) && ip == engine.ip &&
+           !is_behind_vlan(engine.address_interface, card->name);
+}
+
+// A thread of its own, as opening takes long enough to hold all channels up. The old sockets are closed first, as the
+// queues may be the same ones. Each attempt can interrupt the interface, which carries the kernel's traffic meanwhile,
+// so they get rarer.
+static void* reopen(void* argument)
+{
+    struct card* card = argument;
+    pthread_setname_np(pthread_self(), "xdperon-reopen"); // or it has the network thread's
+    pthread_mutex_lock(&ports_lock);
+    struct transport* old = card->xsk;
+    card->xsk = NULL;
+    pthread_mutex_unlock(&ports_lock);
+    if (old)
+    {
+        xsk_close(old);
+    }
+
+    struct transport* fresh = NULL;
+    time_t pause = 1;
+    while (!fresh)
+    {
+        const bool back = is_card_back(card);
+        fresh = back ? open_card(card) : NULL;
+        if (back && !fresh)
+        {
+            char text[320];
+            snprintf(text, sizeof(text), "xdperon: cannot open AF_XDP again: %s", xsk_error());
+            log_error(text);
+        }
+        if (!fresh && pause_reopening(back ? pause : 1))
+        {
+            return NULL;
+        }
+        pause = !back ? 1 : pause < LONGEST_PAUSE_S ? 2 * pause : LONGEST_PAUSE_S;
+    }
+
+    printf("xsk: opened again: %s\n", xsk_description(fresh));
+    fflush(stdout);
+    pthread_mutex_lock(&ports_lock);
+    for (uint32_t port = 0; port < 65536; ++port)
+    {
+        // One that fails is left to its socket, as it was until now.
+        if (engine.ports[port] && !xsk_add_port(fresh, (uint16_t)port))
+        {
+            log_error("xdperon: cannot give AF_XDP all ports again");
+        }
+    }
+    card->xsk = fresh;
+    pthread_mutex_unlock(&ports_lock);
+    atomic_store_explicit(&card->reopened, true, memory_order_release);
+    return NULL;
+}
+
+// A new thread would run where the network thread is pinned, and take its time.
+static void start_reopening(struct card* card)
+{
+    card->lost = true;
+    card->earlier = card->shown;
+    atomic_store_explicit(&card->reopened, false, memory_order_relaxed);
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setaffinity_np(&attributes, sizeof(engine.cores), &engine.cores);
+    card->running = pthread_create(&card->reopening, &attributes, reopen, card) == 0; // or see look_at_cards
+    pthread_attr_destroy(&attributes);
+    use_card(engine.active);
+    engine.count_at_ms = engine.now_ms + COUNT_INTERVAL_MS;
+}
+
+static bool name_cards(const char* interface)
+{
+    if (!is_bond(interface))
+    {
+        snprintf(engine.cards[0].name, IFNAMSIZ, "%s", interface);
+        engine.card_count = 1;
+        return true;
+    }
+    const char* fault = find_bond_fault(interface);
+    if (fault)
+    {
+        AERON_SET_ERR(EINVAL, "%s is a bond that AF_XDP cannot follow: %s", interface, fault);
+        return false;
+    }
+    engine.bond = interface;
+    char names[512] = "";
+    read_bond(interface, "slaves", names, sizeof(names));
+    char* rest = NULL;
+    for (const char* name = strtok_r(names, " ", &rest); name; name = strtok_r(NULL, " ", &rest))
+    {
+        if (engine.card_count == MOST_CARDS)
+        {
+            AERON_SET_ERR(EINVAL, "%s has more than %d ports", interface, MOST_CARDS);
+            return false;
+        }
+        snprintf(engine.cards[engine.card_count++].name, IFNAMSIZ, "%s", name);
+    }
+    if (!engine.card_count)
+    {
+        AERON_SET_ERR(EINVAL, "%s is a bond without ports", interface);
+        return false;
+    }
+    return true;
+}
+
+static void close_cards(void)
+{
+    for (int i = 0; i < engine.card_count; ++i)
+    {
+        if (engine.cards[i].xsk)
+        {
+            xsk_close(engine.cards[i].xsk);
+            engine.cards[i].xsk = NULL;
+        }
+    }
+    engine.xsk = NULL;
+    if (engine.bond_active >= 0)
+    {
+        close(engine.bond_active);
+        engine.bond_active = -1;
+    }
+}
+
+// Only the card in use must open: a bond is there for when a card fails, so a failed spare is no reason to refuse.
+static bool open_cards(void)
+{
+    char reasons[MOST_CARDS][256];
+    for (int i = 0; i < engine.card_count; ++i)
+    {
+        struct card* card = &engine.cards[i];
+        card->xsk = open_card(card);
+        snprintf(reasons[i], sizeof(reasons[i]), "%s", card->xsk ? "" : xsk_error());
+    }
+    struct card* active = find_active_card(); // only now, as opening one may have made the bond use another
+    if (!active || !active->xsk)
+    {
+        AERON_SET_ERR(EIO, "%s", active ? reasons[active - engine.cards] : "the bond uses none of its ports");
+        return false;
+    }
+    use_card(active);
+    for (int i = 0; i < engine.card_count; ++i)
+    {
+        if (engine.cards[i].xsk)
+        {
+            printf("xsk: %s\n", xsk_description(engine.cards[i].xsk));
+        }
+    }
+    fflush(stdout);
+    return true;
 }
 
 static int open_engine(aeron_driver_context_t* context)
@@ -375,6 +628,12 @@ static int open_engine(aeron_driver_context_t* context)
     }
 
     memset(&engine, 0, sizeof(engine));
+    engine.bond_active = -1;
+    stop_reopening = false;
+    if (!name_cards(interface))
+    {
+        return -1;
+    }
     engine.options = options;
     engine.address_interface = address_interface;
     if (sched_getaffinity(0, sizeof(engine.cores), &engine.cores) < 0)
@@ -389,13 +648,11 @@ static int open_engine(aeron_driver_context_t* context)
     engine.state = XSK_COPYING; // any that works: the first look comes at once
     engine.error_log = context->error_log;
     engine.errors = aeron_system_counter_addr(context->system_counters, AERON_SYSTEM_COUNTER_ERRORS);
-    engine.xsk = xsk_open(&options);
-    if (!engine.xsk)
+    if (!open_cards())
     {
-        AERON_SET_ERR(EIO, "%s", xsk_error());
+        close_cards();
         return -1;
     }
-    use_xsk();
     engine.route = open_route_socket();
     if (engine.route < 0 || allocate_counters(context->counters_manager) < 0)
     {
@@ -403,126 +660,99 @@ static int open_engine(aeron_driver_context_t* context)
         {
             close(engine.route);
         }
-        xsk_close(engine.xsk);
-        engine.xsk = NULL;
+        close_cards();
         return -1;
     }
-    printf("xsk: %s\n", xsk_description(engine.xsk));
+    for (int i = 0; i < engine.card_count; ++i)
+    {
+        if (!engine.cards[i].xsk)
+        {
+            start_reopening(&engine.cards[i]);
+        }
+    }
     engine.open = true;
     return 0;
 }
 
-// Returns true when it is to stop.
-static bool pause_reopening(time_t seconds)
+static void use_reopened(struct card* card)
 {
-    struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_sec += seconds;
-    pthread_mutex_lock(&stop_lock);
-    while (!stop_reopening && pthread_cond_timedwait(&stop_changed, &stop_lock, &until) == 0)
+    pthread_join(card->reopening, NULL);
+    card->running = false;
+    card->lost = false;
+    if (card == engine.active)
     {
+        memset(&engine.peers, 0, sizeof(engine.peers)); // it may be another network
     }
-    const bool stop = stop_reopening;
-    pthread_mutex_unlock(&stop_lock);
-    return stop;
+    use_card(engine.active);
 }
 
-// With the address that the channels are bound to, or AF_XDP would receive nothing for them.
-static bool is_interface_back(void)
+static void drop_datagram(void* context, const struct packet_address* from, const struct packet_address* to,
+                          uint8_t* payload, size_t length)
 {
-    uint32_t ip;
-    return is_interface_up(engine.options.interface) && find_interface_ip(engine.address_interface, &ip) &&
-           ip == engine.ip && !is_behind_vlan(engine.address_interface, engine.options.interface);
+    (void)from;
+    (void)to;
+    (void)payload;
+    (void)length;
+    *(bool*)context = true;
 }
 
-// A thread of its own, as opening takes long enough to hold all channels up. The old sockets are closed first, as the
-// queues may be the same ones. Each attempt can interrupt the interface, which carries the kernel's traffic meanwhile,
-// so they get rarer.
-static void* reopen(void* unused)
+// Uses the port that the bond does. What arrives at the others is dropped, as the bond does it, so that there is no old
+// datagram when one is used.
+static void follow_bond(void)
 {
-    (void)unused;
-    pthread_setname_np(pthread_self(), "xdperon-reopen"); // or it has the network thread's
-    pthread_mutex_lock(&ports_lock);
-    struct transport* old = engine.xsk;
-    engine.xsk = NULL;
-    pthread_mutex_unlock(&ports_lock);
-    xsk_close(old);
-
-    struct transport* fresh = NULL;
-    time_t pause = 1;
-    while (!fresh)
+    struct card* active = find_active_card();
+    if (active != engine.active)
     {
-        const bool back = is_interface_back();
-        fresh = back ? xsk_open(&engine.options) : NULL;
-        if (back && !fresh)
-        {
-            char text[320];
-            snprintf(text, sizeof(text), "xdperon: cannot open AF_XDP again: %s", xsk_error());
-            log_error(text);
-        }
-        if (!fresh && pause_reopening(back ? pause : 1))
-        {
-            return NULL;
-        }
-        pause = !back ? 1 : pause < LONGEST_PAUSE_S ? 2 * pause : LONGEST_PAUSE_S;
+        char text[128];
+        snprintf(text, sizeof(text), "xdperon: the bond %s uses %s now", engine.bond,
+                 active ? active->name : "no port that was there at the start");
+        log_error(text);
+        use_card(active);
     }
-
-    printf("xsk: opened again: %s\n", xsk_description(fresh));
-    fflush(stdout);
-    pthread_mutex_lock(&ports_lock);
-    for (uint32_t port = 0; port < 65536; ++port)
+    for (int i = 0; i < engine.card_count; ++i)
     {
-        // One that fails is left to its socket, as it was until now.
-        if (engine.ports[port] && !xsk_add_port(fresh, (uint16_t)port))
+        struct card* card = &engine.cards[i];
+        bool more = card != active && !card->lost;
+        for (int batch = 0; more && batch < MOST_OLD_BATCHES; ++batch)
         {
-            log_error("xdperon: cannot give AF_XDP all ports again");
+            more = false;
+            xsk_poll(card->xsk, drop_datagram, &more);
         }
     }
-    engine.xsk = fresh;
-    pthread_mutex_unlock(&ports_lock);
-    atomic_store_explicit(&engine.reopened, true, memory_order_release);
-    return NULL;
 }
 
-// A new thread would run where the network thread is pinned, and take its time.
-static void start_reopening(void)
+static void look_at_cards(void)
 {
-    engine.working = false;
-    engine.earlier = engine.shown;
-    atomic_store_explicit(&engine.reopened, false, memory_order_relaxed);
-    stop_reopening = false;
-    pthread_attr_t attributes;
-    pthread_attr_init(&attributes);
-    pthread_attr_setaffinity_np(&attributes, sizeof(engine.cores), &engine.cores);
-    if (pthread_create(&engine.reopening, &attributes, reopen, NULL) != 0)
+    count_the_rest();
+    engine.count_at_ms = engine.now_ms + COUNT_INTERVAL_MS;
+    for (int i = 0; i < engine.card_count; ++i)
     {
-        engine.working = true; // tries again when the state is next looked at
+        struct card* card = &engine.cards[i];
+        if (card->shown.state == XSK_LOST && !card->running)
+        {
+            if (card != engine.active)
+            {
+                log_error("xdperon: AF_XDP is lost on a port that the bond does not use now");
+            }
+            start_reopening(card);
+        }
     }
-    pthread_attr_destroy(&attributes);
-}
-
-static void use_reopened(void)
-{
-    pthread_join(engine.reopening, NULL);
-    memset(&engine.peers, 0, sizeof(engine.peers)); // it may be another network
-    use_xsk();
-    engine.count_at_ms = 0;
 }
 
 static void close_engine(void)
 {
     engine.open = false;
-    if (engine.working)
+    count_the_rest();
+    pthread_mutex_lock(&stop_lock);
+    stop_reopening = true;
+    pthread_cond_broadcast(&stop_changed);
+    pthread_mutex_unlock(&stop_lock);
+    for (int i = 0; i < engine.card_count; ++i)
     {
-        count_the_rest();
-    }
-    else
-    {
-        pthread_mutex_lock(&stop_lock);
-        stop_reopening = true;
-        pthread_cond_signal(&stop_changed);
-        pthread_mutex_unlock(&stop_lock);
-        pthread_join(engine.reopening, NULL);
+        if (engine.cards[i].running)
+        {
+            pthread_join(engine.cards[i].reopening, NULL);
+        }
     }
     if (engine.report)
     {
@@ -531,18 +761,17 @@ static void close_engine(void)
                (unsigned long long)*engine.counters[RECEIVED], (unsigned long long)*engine.counters[RECEIVED_BY_KERNEL],
                (unsigned long long)*engine.counters[UNCLAIMED]);
         printf("aeron: checked those channels' sockets %llu times\n", (unsigned long long)engine.socket_checks);
-        if (engine.xsk)
+        for (int i = 0; i < engine.card_count; ++i)
         {
-            xsk_report(engine.xsk);
+            if (engine.cards[i].xsk)
+            {
+                xsk_report(engine.cards[i].xsk);
+            }
         }
         fflush(stdout);
     }
     close(engine.route);
-    if (engine.xsk)
-    {
-        xsk_close(engine.xsk);
-        engine.xsk = NULL;
-    }
+    close_cards();
 }
 
 static struct owner* find_owner(const aeron_udp_transport_poller_t* poller)
@@ -685,7 +914,7 @@ static int receive_from_socket(aeron_udp_channel_transport_t* transport, struct 
 {
     struct channel* channel = transport->bindings_clientd;
     const bool on_xdp = channel && channel->on_xdp;
-    if (on_xdp && engine.working && !engine.sockets_due && engine.now_ms >= channel->active_until_ms)
+    if (on_xdp && engine.xsk && !engine.sockets_due && engine.now_ms >= channel->active_until_ms)
     {
         return 0;
     }
@@ -722,11 +951,20 @@ static int poller_poll(aeron_udp_transport_poller_t* poller, struct mmsghdr* mes
     engine.sockets_due = *looked != engine.now_ms;
     *looked = engine.now_ms;
 
-    if (!engine.working && atomic_load_explicit(&engine.reopened, memory_order_acquire))
+    for (int i = 0; i < engine.card_count; ++i)
     {
-        use_reopened();
+        struct card* card = &engine.cards[i];
+        if (card->running && atomic_load_explicit(&card->reopened, memory_order_acquire))
+        {
+            use_reopened(card);
+        }
     }
-    if (engine.working)
+    if (engine.bond && engine.now_ms >= engine.bond_at_ms)
+    {
+        follow_bond();
+        engine.bond_at_ms = engine.now_ms + BOND_INTERVAL_MS;
+    }
+    if (engine.xsk)
     {
         xsk_poll(engine.xsk, on_datagram, NULL);
         if (engine.received)
@@ -734,22 +972,17 @@ static int poller_poll(aeron_udp_transport_poller_t* poller, struct mmsghdr* mes
             add_to(RECEIVED, engine.received);
             engine.received = 0;
         }
-        if (engine.now_ms >= engine.count_at_ms)
-        {
-            count_the_rest();
-            engine.count_at_ms = engine.now_ms + COUNT_INTERVAL_MS;
-            if (engine.state == XSK_LOST)
-            {
-                start_reopening();
-            }
-        }
+    }
+    if (engine.now_ms >= engine.count_at_ms)
+    {
+        look_at_cards();
     }
     const int datagrams = owner->datagrams;
     *bytes += owner->bytes;
     owner->datagrams = 0;
     owner->bytes = 0;
 
-    if (engine.working && !engine.sockets_due && owner->kernel_channels == 0 && engine.now_ms >= owner->active_until_ms)
+    if (engine.xsk && !engine.sockets_due && owner->kernel_channels == 0 && engine.now_ms >= owner->active_until_ms)
     {
         return datagrams;
     }
@@ -852,12 +1085,31 @@ static void hide_kernel_channel(const struct channel* channel)
     }
 }
 
+static void remove_port(uint16_t port)
+{
+    for (int i = 0; i < engine.card_count; ++i)
+    {
+        if (engine.cards[i].xsk)
+        {
+            xsk_remove_port(engine.cards[i].xsk, port);
+        }
+    }
+}
+
 // While there is no AF_XDP, the port is only remembered.
 static bool open_port(uint16_t port)
 {
     pthread_mutex_lock(&ports_lock);
-    engine.ports[port] = !engine.xsk || xsk_add_port(engine.xsk, port);
-    const bool opened = engine.ports[port];
+    bool opened = true;
+    for (int i = 0; opened && i < engine.card_count; ++i)
+    {
+        opened = !engine.cards[i].xsk || xsk_add_port(engine.cards[i].xsk, port);
+    }
+    engine.ports[port] = opened;
+    if (!opened)
+    {
+        remove_port(port);
+    }
     pthread_mutex_unlock(&ports_lock);
     return opened;
 }
@@ -866,10 +1118,7 @@ static void close_port(uint16_t port)
 {
     pthread_mutex_lock(&ports_lock);
     engine.ports[port] = false;
-    if (engine.xsk)
-    {
-        xsk_remove_port(engine.xsk, port);
-    }
+    remove_port(port);
     pthread_mutex_unlock(&ports_lock);
 }
 
@@ -941,7 +1190,7 @@ static int channel_send(aeron_udp_channel_data_paths_t* data_paths, aeron_udp_ch
     const struct channel* channel = transport->bindings_clientd;
     const struct sockaddr_in* to =
         (const struct sockaddr_in*)(transport->connected_address ? transport->connected_address : address);
-    struct peer* peer = engine.working && channel && channel->on_xdp && to->sin_family == AF_INET
+    struct peer* peer = engine.xsk && channel && channel->on_xdp && to->sin_family == AF_INET
                             ? peers_find(&engine.peers, to->sin_addr.s_addr, engine.now_ms)
                             : NULL;
     for (size_t i = 0; peer && i < count; ++i)

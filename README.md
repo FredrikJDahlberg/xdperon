@@ -154,8 +154,8 @@ sudo build/xdperon-ping ping --interface ens5 --transport xdp --peer 10.0.0.12 -
 - **`--address-interface NAME`** is for a network card whose packets belong to another interface, which has the IP
   address, such as a port of a bridge. `--interface` is then the card, where the program is attached, and this the other.
   An address on a VLAN of the card is refused: AF_XDP would send without the tag. So is a bond as `--interface`, where
-  all that arrives would be lost. Give its active port, and the bond as the address's interface; AF_XDP does not move to
-  another port with the bond.
+  all that arrives would be lost. Give its active port, and the bond as the address's interface. Aeron's transport does
+  take a bond, and [follows it](#with-a-bond).
 - `build/xdperon-ping --help` lists the rest.
 
 The two sides are independent, so `udp` on one and `xdp` on the other works too.
@@ -213,7 +213,7 @@ user with three capabilities. The applications need none.
 
 | Variable | Meaning |
 | --- | --- |
-| `XDPERON_INTERFACE` | Required: the interface to use |
+| `XDPERON_INTERFACE` | Required: the interface to use, or an active-backup [bond](#with-a-bond) |
 | `XDPERON_ADDRESS_INTERFACE` | The interface that has the address, when that is another: see `--address-interface` above |
 | `XDPERON_QUEUE` | One queue of the interface to use; unset, it receives on all |
 | `XDPERON_COPY` | `off` to insist on zero-copy, as is best where latency matters; `on` to copy; `auto`, the default, takes either |
@@ -280,6 +280,23 @@ errors goes up. A client finds the state by the type 7880 and the registration i
 - `AERON_SOCKET_SO_RCVBUF` still limits the receiver window, though AF_XDP does not use that buffer.
 - **The type of service is sent as Aeron has it**, from `AERON_SOCKET_TOS` or a channel's `so-tos`, so a network can give
   Aeron's datagrams priority by their DSCP. The value is that of the whole byte: 184 for expedited forwarding.
+
+### With a bond
+
+Name the bond in `XDPERON_INTERFACE`, as in `XDPERON_INTERFACE=bond0`. AF_XDP is then open on each of its ports from the
+start, and the driver uses the one that the bond does. It looks 100 times a second, so it follows within about 10 ms of
+the bond's own change. How soon the bond changes is up to the bond: see its `miimon`. Aeron sends again what was lost
+meanwhile. Each change is in Aeron's error log.
+
+- The bond's mode must be `active-backup`, and its `fail_over_mac` not `follow`. Others are refused.
+- It takes up to four ports. One that is added later is not used until the driver starts again: while the bond uses it,
+  the kernel carries everything.
+- A port that AF_XDP cannot open is no reason not to start, unless it is the one in use. The reason is in Aeron's error
+  log, and it is tried again. `XDPERON_COPY=off` holds for each port.
+- Each port takes 16 MB for packets, and 8 MB more for each queue after its first. `xdperon-check` looks at all ports.
+- The driver's counters are the sums of all ports, and the state is that of the one in use.
+
+**This was tested on virtual links only**, with every byte of a stream compared, and not on real network cards.
 
 ### Which channels are left to the kernel
 
