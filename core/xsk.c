@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // AF_XDP sockets: one for each queue to receive from, with a UMEM of its own, and the first one also sends. Nothing here
 // ends the process, so that a program can be told about a failure and carry on.
+#include <arpa/inet.h>
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <errno.h>
@@ -64,7 +65,7 @@ struct endpoint
 {
     uint32_t ip;
     uint16_t port;
-    uint16_t zero;
+    uint16_t vlan; // network byte order too
 };
 
 // The interface's own counts of packets that it had no room for. Drivers differ in which they use.
@@ -102,6 +103,7 @@ struct transport
     uint64_t free_frames[TX_FRAMES];
     uint32_t free_count;
     struct packet_address local;
+    uint16_t vlan; // or 0
     size_t max_payload;
     char description[96];
     uint64_t damaged;
@@ -176,8 +178,12 @@ static void receive(struct transport* self, struct queue* queue, transport_handl
         struct packet_address to;
         uint8_t* payload;
         size_t length;
+        uint16_t vlan;
+        size_t frame_length = descriptor->len;
         uint8_t* frame = xsk_umem__get_data(queue->memory, xsk_umem__add_offset_to_addr(descriptor->addr));
-        if (packet_parse(frame, descriptor->len, &from, &to, &payload, &length) && to.ip == self->local.ip)
+        frame = packet_untag(frame, &frame_length, &vlan);
+        if (packet_parse(frame, frame_length, &from, &to, &payload, &length) && to.ip == self->local.ip &&
+            vlan == self->vlan)
         {
             // The kernel would have checked this, but XDP comes before it.
             if (packet_intact(frame))
@@ -252,9 +258,14 @@ bool xsk_queue(struct transport* self, uint16_t from_port, uint8_t type_of_servi
     from.port = from_port;
     const uint64_t address = self->free_frames[--self->free_count];
     uint8_t* frame = xsk_umem__get_data(self->queues[0].memory, address);
-    memcpy(frame + PACKET_HEADER_LENGTH, payload, length);
+    const size_t before = self->vlan ? PACKET_TAG_LENGTH : 0;
+    memcpy(frame + before + PACKET_HEADER_LENGTH, payload, length);
     struct xdp_desc* descriptor = xsk_ring_prod__tx_desc(&self->tx, index);
-    const size_t frame_length = packet_write_headers(frame, &from, to, type_of_service, length);
+    const size_t frame_length = before + packet_write_headers(frame + before, &from, to, type_of_service, length);
+    if (self->vlan)
+    {
+        packet_tag(frame, self->vlan);
+    }
     *descriptor = (struct xdp_desc){ .addr = address, .len = (uint32_t)frame_length };
     xsk_ring_prod__submit(&self->tx, 1);
     return true;
@@ -277,7 +288,7 @@ bool xsk_send(struct transport* self, const struct packet_address* to, const uin
 
 bool xsk_add_port(struct transport* self, uint16_t port)
 {
-    const struct endpoint endpoint = { .ip = self->local.ip, .port = port };
+    const struct endpoint endpoint = { .ip = self->local.ip, .port = port, .vlan = htons(self->vlan) };
     const uint8_t present = 1;
     return bpf_map_update_elem(self->endpoints, &endpoint, &present, BPF_ANY) == 0 ||
            failed("cannot register the port: %s", strerror(errno));
@@ -285,7 +296,7 @@ bool xsk_add_port(struct transport* self, uint16_t port)
 
 void xsk_remove_port(struct transport* self, uint16_t port)
 {
-    const struct endpoint endpoint = { .ip = self->local.ip, .port = port };
+    const struct endpoint endpoint = { .ip = self->local.ip, .port = port, .vlan = htons(self->vlan) };
     bpf_map_delete_elem(self->endpoints, &endpoint);
 }
 
@@ -672,7 +683,14 @@ static bool open_sockets(struct transport* self, const struct transport_options*
                       "interface with the address. Aeron's transport takes the bond",
                       options->interface);
     }
-    const size_t most = MAX_FRAME - PACKET_HEADER_LENGTH; // or a peer on AF_XDP could not receive it
+    self->vlan = options->vlan;
+    if (self->vlan && strips_tags(options->interface))
+    {
+        return failed("%s takes VLAN tags off before AF_XDP sees them: ethtool -K %s rxvlan off", options->interface,
+                      options->interface);
+    }
+    const size_t tag = self->vlan ? PACKET_TAG_LENGTH : 0;
+    const size_t most = MAX_FRAME - tag - PACKET_HEADER_LENGTH; // or a peer on AF_XDP could not receive it
     self->max_payload = mtu - IP_AND_UDP_LENGTH < most ? mtu - IP_AND_UDP_LENGTH : most;
     uint32_t first = 0;
     if (options->queue != ALL_QUEUES)
@@ -716,8 +734,13 @@ static bool open_sockets(struct transport* self, const struct transport_options*
     {
         snprintf(last, sizeof(last), " to %u", first + queues - 1);
     }
-    snprintf(self->description, sizeof(self->description), "%s queue %u%s, %s XDP, %s", options->interface, first, last,
-             options->generic_xdp ? "generic" : "native", zero_copy ? "zero-copy" : "copy mode");
+    char vlan[16] = "";
+    if (self->vlan)
+    {
+        snprintf(vlan, sizeof(vlan), ", VLAN %u", self->vlan);
+    }
+    snprintf(self->description, sizeof(self->description), "%s queue %u%s, %s XDP, %s%s", options->interface, first,
+             last, options->generic_xdp ? "generic" : "native", zero_copy ? "zero-copy" : "copy mode", vlan);
     return true;
 }
 

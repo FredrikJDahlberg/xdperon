@@ -9,6 +9,7 @@ enum
     ETHERNET_LENGTH = 14,
     IP_LENGTH = 20,
     UDP_LENGTH = 8,
+    VLAN_ID_MASK = 0x0fff, // of a tag, whose other bits are a priority
     PROTOCOL_UDP = 17
 };
 
@@ -108,6 +109,26 @@ bool packet_parse(uint8_t* frame, size_t frame_length, struct packet_address* fr
     *payload = frame + PACKET_HEADER_LENGTH;
     *payload_length = udp_length - UDP_LENGTH;
     return true;
+}
+
+void packet_tag(uint8_t* frame, uint16_t vlan)
+{
+    memmove(frame, frame + PACKET_TAG_LENGTH, 2 * PACKET_MAC_LENGTH);
+    put16(frame + 12, 0x8100);
+    put16(frame + 14, vlan);
+}
+
+uint8_t* packet_untag(uint8_t* frame, size_t* length, uint16_t* vlan)
+{
+    *vlan = 0;
+    if (*length < ETHERNET_LENGTH + PACKET_TAG_LENGTH || get16(frame + 12) != 0x8100)
+    {
+        return frame;
+    }
+    *vlan = get16(frame + 14) & VLAN_ID_MASK;
+    memmove(frame + PACKET_TAG_LENGTH, frame, 2 * PACKET_MAC_LENGTH);
+    *length -= PACKET_TAG_LENGTH;
+    return frame + PACKET_TAG_LENGTH;
 }
 
 bool packet_intact(const uint8_t* frame)

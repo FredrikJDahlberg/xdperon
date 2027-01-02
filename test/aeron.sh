@@ -16,6 +16,7 @@
 #   paths     a router with a smaller MTU on the way, and datagrams too long for AF_XDP
 #   health    an interface that goes down, comes back, and is replaced while the driver runs
 #   bond      an active-backup bond that changes from port to port under a stream, and every byte compared
+#   vlan      every byte compared on a VLAN, also on one over a bond that changes its port
 #   service   the type of service, as a driver's setting and as a channel's
 #   unbound   round trips from sockets bound to no address, and what they cost in system calls
 set -euo pipefail
@@ -801,6 +802,96 @@ bond() {
     printf '%-24s passed: %s\n' "bond" "$(tail -n 1 "${OUT}/checker")"
 }
 
+# A virtual link otherwise hands the tags over beside the packets, which a network does not.
+keep_tags() { # <namespace> <interface>
+    ip netns exec "$1" ethtool -K "$2" txvlan off rxvlan off >/dev/null
+}
+
+add_vlan() { # <namespace> <interface> <address>
+    ip -n "$1" link add link "$2" name tagged type vlan id 100
+    ip -n "$1" link set tagged up
+    ip netns exec "$1" ethtool -K tagged tx off >/dev/null
+    ip -n "$1" addr add "$3/24" dev tagged
+}
+
+vlan() {
+    local elsewhere=XDPERON_ADDRESS_INTERFACE=tagged
+    keep_tags "${A}" veth-a
+    keep_tags "${B}" veth-b
+    keep_tags "${NETWORK}" to-a
+    keep_tags "${NETWORK}" to-b
+    ip -n "${A}" addr flush dev veth-a
+    ip -n "${B}" addr flush dev veth-b
+    add_vlan "${A}" veth-a 10.98.0.1
+    add_vlan "${B}" veth-b 10.98.0.2
+    contents "VLAN, xdp" xdp xdp 1 20000 5000 "${elsewhere}"
+    carried_by_xdp a
+    grep -q "^xsk: veth-a queue 0, native XDP, copy mode, VLAN 100$" "${OUT}/driver-a" || fail "vlan: not shown"
+    contents "VLAN, xdp to udp" xdp udp 1 20000 5000 "${elsewhere}"
+    contents "VLAN, udp to xdp" udp xdp 1 20000 5000 "${elsewhere}"
+    # The largest datagrams that AF_XDP carries, and the smallest that the kernel must split.
+    contents "VLAN, MTU 1472" xdp xdp 1 20000 5000 "${elsewhere}" AERON_MTU_LENGTH=1472
+    carried_by_xdp a
+    contents "VLAN, MTU 1504" xdp xdp 1 20000 5000 "${elsewhere}" AERON_MTU_LENGTH=1504
+
+    ip -n "${B}" link del tagged
+    if ip -n "${B}" link add bond0 type bond mode active-backup miimon 20 2>/dev/null; then
+        vlan_on_bond "${elsewhere}"
+        ip -n "${B}" link del bond0
+        ip -n "${B}" link del veth-c
+    fi
+    ip -n "${A}" link del tagged
+    ip -n "${A}" addr add 10.98.0.1/24 dev veth-a
+    ip -n "${B}" addr add 10.98.0.2/24 dev veth-b
+    ip -n "${B}" link set veth-b up
+}
+
+vlan_on_bond() {
+    local sender checker port other before
+    local stream=(10.98.0.2 20160 5000 1 0 1000)
+    rm -f "${OUT}"/*
+    ip link add veth-c netns "${B}" type veth peer name to-c netns "${NETWORK}"
+    ip netns exec "${B}" ethtool -K veth-c tx off >/dev/null
+    keep_tags "${B}" veth-c
+    keep_tags "${NETWORK}" to-c
+    ip -n "${B}" link set veth-b down
+    ip -n "${B}" link set veth-b master bond0
+    ip -n "${B}" link set veth-c master bond0
+    ip -n "${NETWORK}" link set to-c master bridge up
+    ip -n "${B}" link set bond0 up
+    add_vlan "${B}" bond0 10.98.0.2
+    ip -n "${A}" neigh flush dev tagged
+    sleep 1
+    start_driver a xdp "$1"
+    start_driver b xdp "$1" XDPERON_INTERFACE=bond0
+    (in_space a "${CONTENT}" send "${stream[@]}") >"${OUT}/sender" 2>&1 &
+    sender=$!
+    (in_space b "${CONTENT}" check "${stream[@]}") >"${OUT}/checker" 2>&1 &
+    checker=$!
+    sleep 2
+    for _ in 1 2; do
+        at_least b 1000 "datagrams received by AF_XDP"
+        port="$(active_port)"
+        other=veth-b
+        [[ "${port}" == veth-c ]] || other=veth-c
+        before="$(shown b "datagrams received by AF_XDP")"
+        ip -n "${NETWORK}" link set "to-${port#veth-}" down
+        sleep 1.5
+        [[ "$(active_port)" == "${other}" ]] || fail "vlan: the bond did not change from ${port}"
+        has_state 2
+        at_least b $((before + 1000)) "datagrams received by AF_XDP"
+        ip -n "${NETWORK}" link set "to-${port#veth-}" up
+        sleep 0.5
+    done
+    kill -INT "${checker}" || fail "vlan: the stream ended"
+    wait "${checker}" || fail "vlan: the stream"
+    kill -INT "${sender}"
+    wait "${sender}" || fail "vlan: the stream's sender"
+    stop_driver a
+    stop_driver b
+    printf '%-24s passed: %s\n' "VLAN, bond" "$(tail -n 1 "${OUT}/checker")"
+}
+
 active_port() {
     ip netns exec "${B}" cat /sys/class/net/bond0/bonding/active_slave
 }
@@ -850,7 +941,11 @@ run() {
         refused "unknown interface" "nosuch0" XDPERON_INTERFACE=nosuch0
         ip -n "${A}" link add link veth-a name tagged type vlan id 100
         ip -n "${A}" addr add 10.97.0.1/24 dev tagged
-        refused "address on a VLAN" "tagged is on a VLAN" XDPERON_INTERFACE=veth-a XDPERON_ADDRESS_INTERFACE=tagged
+        refused "VLAN, tags taken off" "ethtool -K veth-a rxvlan off" XDPERON_INTERFACE=veth-a \
+            XDPERON_ADDRESS_INTERFACE=tagged
+        ip -n "${A}" link add link tagged name inner type vlan id 7
+        ip -n "${A}" addr add 10.96.0.1/24 dev inner
+        refused "VLAN in a VLAN" "VLAN within a VLAN" XDPERON_INTERFACE=veth-a XDPERON_ADDRESS_INTERFACE=inner
         ip -n "${A}" link del tagged
         refused "bad queue" "XDPERON_QUEUE must" XDPERON_INTERFACE=veth-a XDPERON_QUEUE=x
         refused "bad report" "XDPERON_REPORT must" XDPERON_INTERFACE=veth-a XDPERON_REPORT=yes
@@ -886,13 +981,14 @@ run() {
         ;;
     health) health ;;
     bond) bond ;;
+    vlan) vlan ;;
     service) service ;;
     unbound) unbound ;;
     *) fail "no test named $1" ;;
     esac
 }
 
-(($#)) || set -- ping stream others contents churn counters queues paths health bond service unbound
+(($#)) || set -- ping stream others contents churn counters queues paths health bond vlan service unbound
 for name in "$@"; do
     run "${name}"
 done

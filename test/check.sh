@@ -80,8 +80,14 @@ wait "${pong}" || fail "in use: the program that was there did not go on"
 ip -n "${SPACE}" link add good.5 link good type vlan id 5
 ip -n "${SPACE}" addr add 10.94.0.1/24 dev good.5
 ip -n "${SPACE}" link set good.5 up
-expect "VLAN" 1 "^FAIL +address: good.5 is on a VLAN" "${CHECK}" --interface good --address-interface good.5
-refuses "VLAN" --interface good --address-interface good.5
+expect "VLAN, tags taken off" 1 "^FAIL +VLAN: 5, and good takes" "${CHECK}" --interface good --address-interface good.5
+refuses "VLAN, tags taken off" --interface good --address-interface good.5
+inside ethtool -K good rxvlan off >/dev/null
+expect "VLAN" 0 "^warn +opening: good .*, VLAN 5" "${CHECK}" --interface good --address-interface good.5 --open
+ip -n "${SPACE}" link add good.5.6 link good.5 type vlan id 6
+ip -n "${SPACE}" addr add 10.91.0.1/24 dev good.5.6
+expect "VLAN in a VLAN" 1 "^FAIL +VLAN: good.5.6 is on" "${CHECK}" --interface good --address-interface good.5.6
+refuses "VLAN in a VLAN" --interface good --address-interface good.5.6
 
 ip -n "${SPACE}" link add br0 type bridge
 ip -n "${SPACE}" link set other master br0

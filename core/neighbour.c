@@ -4,6 +4,9 @@
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
+#include <linux/ethtool.h>
+#include <linux/if_vlan.h>
+#include <linux/sockios.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -111,12 +114,27 @@ static bool is_vlan(const char* interface)
     return found;
 }
 
-// Goes down from one interface to those it is built on, which the kernel lists as lower_<name>.
-static bool has_vlan_above(const char* from, const char* interface, bool tagged, int layers)
+static int read_vlan(const char* interface)
+{
+    struct vlan_ioctl_args request = { .cmd = GET_VLAN_VID_CMD };
+    strncpy(request.device1, interface, sizeof(request.device1) - 1);
+    const int any = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    const bool found = any >= 0 && ioctl(any, SIOCGIFVLAN, &request) == 0;
+    if (any >= 0)
+    {
+        close(any);
+    }
+    return found ? request.u.VID : -1;
+}
+
+// Goes down from one interface to those it is built on, which the kernel lists as lower_<name>. Returns false when the
+// one looked for is not among them.
+static bool find_vlan_above(const char* from, const char* interface, int* vlan, int layers)
 {
     if (strcmp(from, interface) == 0)
     {
-        return tagged;
+        *vlan = 0;
+        return true;
     }
     char path[128];
     snprintf(path, sizeof(path), "/sys/class/net/%s", from);
@@ -125,22 +143,41 @@ static bool has_vlan_above(const char* from, const char* interface, bool tagged,
     {
         return false;
     }
-    tagged = tagged || is_vlan(from);
     bool found = false;
     for (const struct dirent* entry; !found && (entry = readdir(directory));)
     {
         if (strncmp(entry->d_name, "lower_", 6) == 0)
         {
-            found = has_vlan_above(entry->d_name + 6, interface, tagged, layers - 1);
+            found = find_vlan_above(entry->d_name + 6, interface, vlan, layers - 1);
         }
     }
     closedir(directory);
+    if (found && is_vlan(from))
+    {
+        *vlan = *vlan ? -1 : read_vlan(from);
+    }
     return found;
 }
 
-bool is_behind_vlan(const char* address_interface, const char* interface)
+int find_vlan(const char* address_interface, const char* interface)
 {
-    return has_vlan_above(address_interface, interface, false, MOST_LAYERS);
+    int vlan = 0;
+    find_vlan_above(address_interface, interface, &vlan, MOST_LAYERS);
+    return vlan;
+}
+
+bool strips_tags(const char* interface)
+{
+    struct ethtool_value flags = { .cmd = ETHTOOL_GFLAGS };
+    struct ifreq request = { .ifr_data = (void*)&flags };
+    strncpy(request.ifr_name, interface, IFNAMSIZ - 1);
+    const int any = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    const bool strips = any >= 0 && ioctl(any, SIOCETHTOOL, &request) == 0 && flags.data & ETH_FLAG_RXVLAN;
+    if (any >= 0)
+    {
+        close(any);
+    }
+    return strips;
 }
 
 static bool look_up(const char* interface, const char* ip, uint8_t* mac)
