@@ -2,6 +2,7 @@
 // This host's address, and its neighbours' MAC addresses: those are looked up in the kernel's ARP table, after sending
 // a datagram to make the kernel ask.
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -18,7 +19,8 @@ enum
 {
     ATTEMPTS = 50, // 100 ms apart
     DISCARD_PORT = 9,
-    ARP_COMPLETE = 0x2
+    ARP_COMPLETE = 0x2,
+    MOST_LAYERS = 8 // of interfaces on each other, as the kernel allows
 };
 
 bool find_interface_ip(const char* interface, uint32_t* ip)
@@ -36,6 +38,57 @@ bool find_interface_ip(const char* interface, uint32_t* ip)
     errno = reason;
     *ip = found ? ((const struct sockaddr_in*)&request.ifr_addr)->sin_addr.s_addr : 0;
     return found;
+}
+
+static bool is_vlan(const char* interface)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/class/net/%s/uevent", interface);
+    FILE* file = fopen(path, "r");
+    if (!file)
+    {
+        return false;
+    }
+    char line[128];
+    bool found = false;
+    while (!found && fgets(line, sizeof(line), file))
+    {
+        found = strcmp(line, "DEVTYPE=vlan\n") == 0;
+    }
+    fclose(file);
+    return found;
+}
+
+// Goes down from one interface to those it is built on, which the kernel lists as lower_<name>.
+static bool has_vlan_above(const char* from, const char* interface, bool tagged, int layers)
+{
+    if (strcmp(from, interface) == 0)
+    {
+        return tagged;
+    }
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/class/net/%s", from);
+    DIR* directory = layers ? opendir(path) : NULL;
+    if (!directory)
+    {
+        return false;
+    }
+    tagged = tagged || is_vlan(from);
+    bool found = false;
+    for (const struct dirent* entry; !found && (entry = readdir(directory));)
+    {
+        if (strncmp(entry->d_name, "lower_", 6) == 0)
+        {
+            found = has_vlan_above(entry->d_name + 6, interface, tagged, layers - 1);
+        }
+    }
+    closedir(directory);
+    return found;
+}
+
+bool is_behind_vlan(const char* address_interface, const char* interface)
+{
+    return has_vlan_above(address_interface, interface, false, MOST_LAYERS);
 }
 
 static bool look_up(const char* interface, const char* ip, uint8_t* mac)

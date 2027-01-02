@@ -5,6 +5,7 @@
 #include <bpf/libbpf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/bpf.h>
 #include <linux/ethtool.h>
 #include <linux/if_link.h>
 #include <linux/if_xdp.h>
@@ -40,6 +41,7 @@ enum
     BATCH = 64,
     BIND_ATTEMPTS = 40, // 50 ms apart
     DROP_FILES = 3,
+    MAX_FRAME = FRAME_SIZE - XDP_PACKET_HEADROOM, // that can be received: the XDP program has the same number
     IP_AND_UDP_LENGTH = 28,
     ETHERNET_MTU = 1500
 };
@@ -636,7 +638,7 @@ static bool open_sockets(struct xsk_transport* self, const struct transport_opti
     {
         return false;
     }
-    const size_t most = FRAME_SIZE - PACKET_HEADER_LENGTH;
+    const size_t most = MAX_FRAME - PACKET_HEADER_LENGTH; // or a peer on AF_XDP could not receive it
     self->max_payload = mtu - IP_AND_UDP_LENGTH < most ? mtu - IP_AND_UDP_LENGTH : most;
     uint32_t first = 0;
     if (options->queue != ALL_QUEUES)

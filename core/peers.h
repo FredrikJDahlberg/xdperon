@@ -3,6 +3,7 @@
 #ifndef XDPERON_PEERS_H
 #define XDPERON_PEERS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "packet.h"
@@ -23,6 +24,10 @@ struct peer
     uint32_t ip; // 0 when free
     uint8_t mac[PACKET_MAC_LENGTH];
     int64_t heard_ms;
+    // For the caller, which looks the route up: the longest payload it takes, and when to look again. Both are 0 for
+    // a new peer.
+    size_t path_payload;
+    int64_t path_due_ms;
 };
 
 struct peers
@@ -34,7 +39,7 @@ struct peers
 void peers_heard(struct peers* peers, uint32_t ip, const uint8_t* mac, int64_t now_ms);
 
 // Returns NULL for a peer not heard for PEER_LIFETIME_MS: its address may have moved to another machine.
-const uint8_t* peers_find(const struct peers* peers, uint32_t ip, int64_t now_ms);
+struct peer* peers_find(struct peers* peers, uint32_t ip, int64_t now_ms);
 
 #ifdef __cplusplus
 }

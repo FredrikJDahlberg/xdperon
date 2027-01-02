@@ -13,6 +13,7 @@
 #             every byte compared
 #   counters  what AeronStat shows of the transport while the drivers run
 #   queues    every byte compared, while the datagrams arrive on two queues at random
+#   paths     a router with a smaller MTU on the way, and datagrams too long for AF_XDP
 #   unbound   round trips from sockets bound to no address, and what they cost in system calls
 set -euo pipefail
 
@@ -469,6 +470,78 @@ address_elsewhere() {
     done
 }
 
+# round_trips <name> <bytes>: between the drivers that run, whatever carries it
+round_trips() {
+    (in_space b "${BINARIES}/cpong" -c "${PING_CHANNEL}" -C "${PONG_CHANNEL}") >"${OUT}/pong" 2>&1 &
+    local pong=$!
+    (in_space a timeout 20 "${BINARIES}/cping" -c "${PING_CHANNEL}" -C "${PONG_CHANNEL}" -m 2000 -w 10 -L "$2") \
+        >"${OUT}/ping" 2>&1 || fail "$1: ping"
+    kill -INT "${pong}"
+    wait "${pong}" || true
+    sleep 2 # until the ping's publication is gone: the next cpong would answer to it alone
+}
+
+# The way from a to b's second address is through a router, whose next link takes 1,400 bytes. What b sends from that
+# address goes back the same way, so a learns the router's MAC address for it.
+smaller_mtu() {
+    local PING_CHANNEL='aeron:udp?endpoint=10.96.0.2:20123'
+    rm -f "${OUT}"/*
+    ip link add veth-far netns "${B}" mtu 1400 type veth peer name to-far netns "${NETWORK}" mtu 1400
+    ip -n "${B}" addr add 10.96.0.2/24 dev veth-far
+    ip -n "${NETWORK}" addr add 10.96.0.1/24 dev to-far
+    ip -n "${NETWORK}" addr add 10.98.0.254/24 dev bridge
+    ip -n "${B}" link set veth-far up
+    ip -n "${NETWORK}" link set to-far up
+    ip netns exec "${B}" ethtool -K veth-far tx off >/dev/null
+    ip netns exec "${NETWORK}" ethtool -K to-far tx off >/dev/null
+    ip netns exec "${NETWORK}" ethtool -K bridge tx off >/dev/null
+    ip netns exec "${NETWORK}" sysctl -qw net.ipv4.ip_forward=1
+    ip -n "${A}" route add 10.96.0.0/24 via 10.98.0.254
+    ip -n "${B}" route add default via 10.96.0.1 table 96
+    ip -n "${B}" rule add from 10.96.0.2 lookup 96
+    start_driver a xdp
+    start_driver b udp
+    round_trips "smaller MTU, short" 100
+    at_least a 2000 "datagrams sent by AF_XDP"
+    round_trips "smaller MTU, long" 1376
+    at_least a 2000 "datagrams sent by the kernel"
+    stop_driver a
+    stop_driver b
+    ip -n "${B}" rule del from 10.96.0.2 lookup 96
+    ip -n "${B}" link del veth-far
+    ip -n "${A}" route del 10.96.0.0/24
+    ip -n "${NETWORK}" addr del 10.98.0.254/24 dev bridge
+    printf '%-24s passed\n' "smaller MTU on the way"
+}
+
+# Generic XDP takes an interface with any MTU, but a datagram may be too long for AF_XDP's frames.
+long_datagrams() {
+    local bytes
+    rm -f "${OUT}"/*
+    set_mtu 9000
+    start_driver a udp AERON_MTU_LENGTH=8192
+    start_driver b xdp AERON_MTU_LENGTH=8192 XDPERON_GENERIC_XDP=1
+    # The longest that fits, the next, and a much longer one: 32 bytes are added, the sum is rounded up to a multiple of
+    # 32, and the headers are 42.
+    for bytes in 3744 3745 6000; do
+        round_trips "long datagrams, ${bytes}" "${bytes}"
+    done
+    at_least b 2000 "datagrams received by AF_XDP"
+    at_least b 4000 "datagrams received by the kernel"
+    stop_driver a
+    stop_driver b
+    grep -q '^xsk: rx dropped 0,' "${OUT}/driver-b" || fail "long datagrams: dropped"
+    set_mtu 1500
+    printf '%-24s passed\n' "long datagrams"
+}
+set_mtu() {
+    ip -n "${A}" link set veth-a mtu "$1"
+    ip -n "${B}" link set veth-b mtu "$1"
+    ip -n "${NETWORK}" link set to-a mtu "$1"
+    ip -n "${NETWORK}" link set to-b mtu "$1"
+    ip -n "${NETWORK}" link set bridge mtu "$1"
+}
+
 # refused <name> <message> <variables...>
 refused() {
     local name="$1" message="$2"
@@ -513,6 +586,10 @@ run() {
         refused "dedicated threads" "one thread" XDPERON_INTERFACE=veth-a AERON_THREADING_MODE=DEDICATED
         refused "no interface" "XDPERON_INTERFACE must" X=1
         refused "unknown interface" "nosuch0" XDPERON_INTERFACE=nosuch0
+        ip -n "${A}" link add link veth-a name tagged type vlan id 100
+        ip -n "${A}" addr add 10.97.0.1/24 dev tagged
+        refused "address on a VLAN" "tagged is on a VLAN" XDPERON_INTERFACE=veth-a XDPERON_ADDRESS_INTERFACE=tagged
+        ip -n "${A}" link del tagged
         refused "bad queue" "XDPERON_QUEUE must" XDPERON_INTERFACE=veth-a XDPERON_QUEUE=x
         refused "bad report" "XDPERON_REPORT must" XDPERON_INTERFACE=veth-a XDPERON_REPORT=yes
         refused "Aeron's counter type" "at least 1000" XDPERON_INTERFACE=veth-a XDPERON_COUNTER_TYPE=999
@@ -541,12 +618,16 @@ run() {
     churn) churn ;;
     counters) counters ;;
     queues) queues ;;
+    paths)
+        smaller_mtu
+        long_datagrams
+        ;;
     unbound) unbound ;;
     *) fail "no test named $1" ;;
     esac
 }
 
-(($#)) || set -- ping stream others contents churn counters queues unbound
+(($#)) || set -- ping stream others contents churn counters queues paths unbound
 for name in "$@"; do
     run "${name}"
 done
