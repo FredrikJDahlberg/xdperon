@@ -116,7 +116,7 @@ On a Linux host:
 
 ```sh
 sudo apt-get install clang gcc make libbpf-dev libxdp-dev linux-libc-dev
-make                      # build/xdperon-check, build/xdperon-ping and build/libxdperon.a
+make                      # build/libxdperon.a, and the tools build/xdperon-check, -ping and -capture
 ```
 
 It needs root, or [three capabilities](doc/ordinary-user.md), for loading the XDP program, and Linux 5.11 or later for
@@ -190,6 +190,8 @@ sudo build/datagrams ens5 40201 10.0.0.12 40200 "a text"   # on the other host
   time of opening, 3,798 bytes at the most. A smaller MTU further on is for the caller to know.
 - **The library prints nothing** but in `xsk_report`. `xsk_error` says why something failed, and `xsk_description` what
   was opened. libbpf's own messages go where the program sends them.
+- **Its packets can be captured** if the program opens a file with `capture_open` of `core/capture.h`, gives it to
+  `xsk_open`, and calls `capture_look` every second.
 - **It does not reserve ports.** The kernel may give the same one to another program.
 
 ## With Aeron
@@ -312,6 +314,31 @@ its tag. None of this is needed where the switch adds and takes off the tags, an
 - A VLAN within a VLAN is refused. One of the protocol 802.1ad is not noticed, and the kernel carries everything.
 
 **This was tested on virtual links only**, and not on real network cards.
+
+### Capturing packets
+
+`tcpdump` on the host does not see what AF_XDP carries. `xdperon-capture` writes it to a file that `tcpdump` and
+Wireshark read. It can start and stop at any time while the driver runs, and needs no setting of it:
+
+```sh
+build/xdperon-capture --write orders.pcapng --seconds 60
+tcpdump -nn -r orders.pcapng
+build/xdperon-capture --write - | tcpdump -nn -r - udp port 20123   # to look on
+```
+
+- Run it as the driver's user or as root; it needs no capabilities. It finds the driver by `--aeron-dir`, or as Aeron's
+  own tools do, by `AERON_DIR` or the usual directory.
+- **The driver never waits for it.** What does not fit the 32 MB between the two is left out and counted. The tool says
+  how many frames that was, writes it to the file, and then ends with the status 2.
+- The file has whole frames, with their VLAN tags, direction and network card. Anyone who can read it can read the
+  messages, so only its owner can at first. It is never written over an older one, and ends at 1,000 MB, or
+  `--max-size`.
+- The times are those at which xdperon took a batch of datagrams from the card, or gave it one to send. They are of the
+  host's clock, not of the network card's.
+- It has only what AF_XDP carried. For what the kernel does, such as
+  [the first datagrams to a peer](#which-channels-are-left-to-the-kernel), run `tcpdump` on the interface as well.
+- One can run for each driver at a time. A driver with no capture running does nothing for it but look once a second
+  whether one has come. What a capture costs in latency is not measured.
 
 ### Which channels are left to the kernel
 

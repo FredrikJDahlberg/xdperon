@@ -40,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang ethtool gcc g++ iproute2 libbpf-dev libbsd-dev \
-            libxdp-dev linux-libc-dev make uuid-dev zlib1g-dev
+            libxdp-dev linux-libc-dev make tcpdump uuid-dev zlib1g-dev
 
       - name: Build Aeron
         run: |
@@ -53,7 +53,7 @@ jobs:
             --target aeronmd AeronStat cping cpong streaming_publisher rate_subscriber
 
       - name: Build the transport, plain and with the memory checker
-        run: make aeron aeron-sanitized aeron-mismatched build/content build/kernel-channels
+        run: make aeron aeron-sanitized aeron-mismatched build/xdperon-capture build/content build/kernel-channels
 
       - name: Run Aeron over it
         run: |
@@ -65,4 +65,4 @@ jobs:
         run: |
           sudo DRIVER_ENV="LD_PRELOAD=$(gcc -print-file-name=libasan.so)" test/aeron.sh "${AERON}/build/binaries" \
             build/sanitized/libxdperon_aeron.so build/content ping others contents churn counters queues paths health \
-            bond vlan service
+            bond vlan capture service

@@ -16,6 +16,8 @@ extern "C" {
 #define ALL_QUEUES (-1)   // receives on every queue of the interface, and sends on the first
 #define XSK_MAX_QUEUES 16 // for ALL_QUEUES: each adds 8 MB and a little to every poll
 
+struct capture;
+
 struct transport_options
 {
     const char* interface;
@@ -31,6 +33,7 @@ struct transport_options
         COPY_FORCE,
         COPY_ZERO
     } copy;
+    struct capture* capture; // see capture.h, or NULL. It must know the interface, and outlive the transport
 };
 
 typedef void (*transport_handler)(void* context, const struct packet_address* from, const struct packet_address* to,

@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <xdp/xsk.h>
 
+#include "capture.h"
 #include "transport.h"
 
 #ifndef SO_PREFER_BUSY_POLL
@@ -104,6 +105,8 @@ struct transport
     uint32_t free_count;
     struct packet_address local;
     uint16_t vlan; // or 0
+    struct capture* capture; // or NULL
+    int capture_interface;
     size_t max_payload;
     char description[96];
     uint64_t damaged;
@@ -155,6 +158,18 @@ static void wake_transmit(struct transport* self)
     }
 }
 
+static bool is_captured(const struct transport* self)
+{
+    return self->capture && capture_is_on(self->capture);
+}
+
+static uint64_t real_time_ns(void)
+{
+    struct timespec time;
+    clock_gettime(CLOCK_REALTIME, &time);
+    return (uint64_t)time.tv_sec * 1000000000u + (uint64_t)time.tv_nsec;
+}
+
 static void receive(struct transport* self, struct queue* queue, transport_handler handler, void* context)
 {
     if (self->busy_poll || xsk_ring_prod__needs_wakeup(&queue->fill))
@@ -169,6 +184,8 @@ static void receive(struct transport* self, struct queue* queue, transport_handl
         return;
     }
     uint64_t frames[BATCH];
+    const bool captured = is_captured(self);
+    const uint64_t time_ns = captured ? real_time_ns() : 0;
     for (uint32_t i = 0; i < received; ++i)
     {
         const struct xdp_desc* descriptor = xsk_ring_cons__rx_desc(&queue->rx, rx_index + i);
@@ -181,6 +198,10 @@ static void receive(struct transport* self, struct queue* queue, transport_handl
         uint16_t vlan;
         size_t frame_length = descriptor->len;
         uint8_t* frame = xsk_umem__get_data(queue->memory, xsk_umem__add_offset_to_addr(descriptor->addr));
+        if (captured)
+        {
+            capture_add(self->capture, self->capture_interface, false, frame, frame_length, time_ns);
+        }
         frame = packet_untag(frame, &frame_length, &vlan);
         if (packet_parse(frame, frame_length, &from, &to, &payload, &length) && to.ip == self->local.ip &&
             vlan == self->vlan)
@@ -265,6 +286,10 @@ bool xsk_queue(struct transport* self, uint16_t from_port, uint8_t type_of_servi
     if (self->vlan)
     {
         packet_tag(frame, self->vlan);
+    }
+    if (is_captured(self))
+    {
+        capture_add(self->capture, self->capture_interface, true, frame, frame_length, real_time_ns());
     }
     *descriptor = (struct xdp_desc){ .addr = address, .len = (uint32_t)frame_length };
     xsk_ring_prod__submit(&self->tx, 1);
@@ -682,6 +707,12 @@ static bool open_sockets(struct transport* self, const struct transport_options*
         return failed("%s is a bond, where AF_XDP would lose everything: use its active port, and the bond as the "
                       "interface with the address. Aeron's transport takes the bond",
                       options->interface);
+    }
+    self->capture = options->capture;
+    self->capture_interface = self->capture ? capture_find(self->capture, options->interface) : 0;
+    if (self->capture_interface < 0)
+    {
+        return failed("the capture was not opened for %s", options->interface);
     }
     self->vlan = options->vlan;
     if (self->vlan && strips_tags(options->interface))

@@ -37,6 +37,7 @@
 #include "media/aeron_udp_channel_transport_bindings.h"
 #include "media/aeron_udp_transport_poller.h"
 
+#include "../core/capture.h"
 #include "../core/peers.h"
 #include "../core/transport.h"
 #include "xdperon_counters.h"
@@ -149,7 +150,8 @@ static struct
     struct card* active;   // NULL while a bond uses none
     struct card cards[MOST_CARDS];
     int card_count;
-    const char* bond; // or NULL
+    struct capture* capture; // or NULL
+    const char* bond;        // or NULL
     int bond_active;  // the bond's file that names the port it uses, or -1
     int64_t bond_at_ms;
     bool ports[65536]; // those that AF_XDP is to receive, under ports_lock
@@ -522,6 +524,24 @@ static bool name_cards(const char* interface)
     return true;
 }
 
+// Without one, all else works.
+static void open_capture(const char* aeron_dir)
+{
+    char path[AERON_MAX_PATH + 32];
+    snprintf(path, sizeof(path), "%s/xdperon-capture", aeron_dir);
+    const char* names[MOST_CARDS];
+    for (int i = 0; i < engine.card_count; ++i)
+    {
+        names[i] = engine.cards[i].name;
+    }
+    engine.capture = capture_open(path, names, engine.card_count);
+    if (!engine.capture)
+    {
+        printf("xsk: nothing can be captured, as %s cannot be made: %s\n", path, strerror(errno));
+    }
+    engine.options.capture = engine.capture;
+}
+
 static void close_cards(void)
 {
     for (int i = 0; i < engine.card_count; ++i)
@@ -533,6 +553,11 @@ static void close_cards(void)
         }
     }
     engine.xsk = NULL;
+    if (engine.capture)
+    {
+        capture_close(engine.capture);
+        engine.capture = NULL;
+    }
     if (engine.bond_active >= 0)
     {
         close(engine.bond_active);
@@ -650,6 +675,7 @@ static int open_engine(aeron_driver_context_t* context)
     engine.state = XSK_COPYING; // any that works: the first look comes at once
     engine.error_log = context->error_log;
     engine.errors = aeron_system_counter_addr(context->system_counters, AERON_SYSTEM_COUNTER_ERRORS);
+    open_capture(context->aeron_dir);
     if (!open_cards())
     {
         close_cards();
@@ -725,6 +751,10 @@ static void follow_bond(void)
 
 static void look_at_cards(void)
 {
+    if (engine.capture)
+    {
+        capture_look(engine.capture, (uint64_t)engine.now_ms);
+    }
     count_the_rest();
     engine.count_at_ms = engine.now_ms + COUNT_INTERVAL_MS;
     for (int i = 0; i < engine.card_count; ++i)

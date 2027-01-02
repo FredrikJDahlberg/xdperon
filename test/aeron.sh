@@ -17,6 +17,7 @@
 #   health    an interface that goes down, comes back, and is replaced while the driver runs
 #   bond      an active-backup bond that changes from port to port under a stream, and every byte compared
 #   vlan      every byte compared on a VLAN, also on one over a bond that changes its port
+#   capture   xdperon-capture beside the drivers, and tcpdump reading what it wrote
 #   service   the type of service, as a driver's setting and as a channel's
 #   unbound   round trips from sockets bound to no address, and what they cost in system calls
 set -euo pipefail
@@ -24,6 +25,7 @@ set -euo pipefail
 BINARIES="${1:?usage: aeron.sh <aeron binaries> <libxdperon_aeron.so> <content test> [test...]}"
 LIBRARY="$(realpath "${2:?no library given}")"
 CONTENT="$(realpath "${3:?no content test given}")"
+CAPTURE="${CAPTURE:-$(dirname "${CONTENT}")/xdperon-capture}"
 shift 3
 ID="xa$$"
 A="${ID}a"
@@ -802,6 +804,125 @@ bond() {
     printf '%-24s passed: %s\n' "bond" "$(tail -n 1 "${OUT}/checker")"
 }
 
+# start_capture <name> <a|b> <file> [options...]: its messages go to ${OUT}/<name>.
+start_capture() {
+    local name="$1" side="$2" file="$3"
+    shift 3
+    (in_space "${side}" "${CAPTURE}" --write "${file}" "$@") >"${OUT}/${name}" 2>&1 &
+    CAPTURING=$!
+    for _ in $(seq 100); do
+        ! grep -q "^capturing$" "${OUT}/${name}" || return 0
+        kill -0 "${CAPTURING}" 2>/dev/null || fail "capture: ${name} ended"
+        sleep 0.05
+    done
+    fail "capture: ${name} did not start"
+}
+
+end_capture() { # <name> <process> <what it says>
+    wait "$2" || fail "capture: $1's exit: $?"
+    grep -qE "^$3: [1-9][0-9]* frames written, 0 left out$" "${OUT}/$1" || fail "capture: $1 said something else"
+}
+
+refuses_capture() { # <message> <options...>
+    local message="$1"
+    shift
+    if (in_space a timeout 10 "${CAPTURE}" "$@") >"${OUT}/refused" 2>&1; then
+        fail "capture: not refused: ${message}"
+    fi
+    grep -q "${message}" "${OUT}/refused" || fail "capture: refused, but not as ${message}"
+}
+
+# The frames from an address, one on a line, without the times.
+frames_from() { # <file> <address>
+    tcpdump -nn -t -xx -r "$1" src host "$2" 2>/dev/null |
+        awk '/^\t0x/ { sub(/^[^:]*:/, ""); gsub(/ /, ""); line = line $0; next }
+             { if (line) print line; line = "" }
+             END { if (line) print line }'
+}
+
+capture() {
+    local files="${OUT}/files" a b checker sender sent received missing
+    local test=(10.98.0.2 20170 3000 1 20000 5000)
+    rm -rf "${OUT:?}"/*
+    mkdir "${files}"
+    start_driver a xdp
+    start_driver b xdp
+    start_capture capture-a a "${files}/a"
+    a="${CAPTURING}"
+    start_capture capture-b b "${files}/b"
+    b="${CAPTURING}"
+    refuses_capture "another xdperon-capture" --write "${files}/c"
+    (in_space a timeout 60 "${CONTENT}" send "${test[@]}") >"${OUT}/sender" 2>&1 &
+    sender=$!
+    (in_space b timeout 60 "${CONTENT}" check "${test[@]}") >"${OUT}/checker" 2>&1 || fail "capture: checker"
+    wait "${sender}" || fail "capture: sender"
+    sleep 1.5 # the counts are shown every second
+    sent="$(shown a "datagrams sent by AF_XDP")"
+    received="$(shown a "datagrams received by AF_XDP")"
+    kill -INT "${a}" "${b}"
+    end_capture capture-a "${a}" stopped
+    end_capture capture-b "${b}" stopped
+
+    # As many as the driver counts, and what the one sent is what the other received, to the byte.
+    frames_from "${files}/a" 10.98.0.1 >"${files}/sent"
+    frames_from "${files}/a" 10.98.0.2 >"${files}/received"
+    ((sent > 100 && $(wc -l <"${files}/sent") == sent)) || fail "capture: not the ${sent} sent"
+    (($(wc -l <"${files}/received") == received)) || fail "capture: not the ${received} received"
+    missing="$(comm -23 <(sort "${files}/sent") <(frames_from "${files}/b" 10.98.0.1 | sort) | wc -l)"
+    ((missing < 10)) || fail "capture: ${missing} frames sent are not among those received" # the kernel takes the first
+    ! tcpdump -nn -vv -r "${files}/a" 2>/dev/null | grep -qi "bad udp cksum\|bad cksum" || fail "capture: checksums"
+    rm "${files}"/*
+
+    # Beside a stream: one that is killed, the next, one with a small limit, and one that the driver ends before
+    local stream=(10.98.0.2 20171 5000 1 0 1000)
+    (in_space a "${CONTENT}" send "${stream[@]}") >"${OUT}/sender" 2>&1 &
+    sender=$!
+    (in_space b "${CONTENT}" check "${stream[@]}") >"${OUT}/checker" 2>&1 &
+    checker=$!
+    sleep 1
+    start_capture killed a "${files}/killed"
+    sleep 0.5
+    kill -9 "${CAPTURING}"
+    wait "${CAPTURING}" 2>/dev/null || true
+    start_capture next a "${files}/next" --seconds 1
+    end_capture next "${CAPTURING}" stopped
+    refuses_capture "File exists" --write "${files}/next"
+    start_capture limited a "${files}/limited" --max-size 1
+    end_capture limited "${CAPTURING}" "the file is as long as --max-size lets it be"
+    (($(stat -c %s "${files}/limited") <= 1 << 20)) || fail "capture: longer than --max-size"
+    # Held up for longer than the driver believes in it
+    start_capture held a "${files}/held"
+    kill -STOP "${CAPTURING}"
+    sleep 4
+    kill -CONT "${CAPTURING}"
+    sleep 0.5
+    kill -INT "${CAPTURING}"
+    local status=0
+    wait "${CAPTURING}" || status=$?
+    ((status == 2)) || fail "capture: held up, and the exit was ${status}"
+    grep -q "held up for seconds" "${OUT}/held" || fail "capture: held up, and not said"
+    (in_space a "${CAPTURE}" --write - --seconds 1 2>/dev/null) | tcpdump -nn -r - 2>/dev/null >"${files}/text"
+    for file in next limited; do
+        tcpdump -nn -r "${files}/${file}" >"${files}/text-${file}" 2>"${OUT}/tcpdump" || fail "capture: ${file}"
+    done
+    for file in text text-next text-limited; do
+        (($(wc -l <"${files}/${file}") > 100)) || fail "capture: too little in ${file}"
+    done
+    kill -INT "${checker}" || fail "capture: the stream ended"
+    wait "${checker}" || fail "capture: the stream"
+    kill -INT "${sender}"
+    wait "${sender}" || fail "capture: the stream's sender"
+    start_capture last b "${files}/last"
+    b="${CAPTURING}"
+    stop_driver a
+    stop_driver b
+    wait "${b}" || fail "capture: the exit after the driver's"
+    grep -q "^the driver ended: " "${OUT}/last" || fail "capture: the driver's end"
+    refuses_capture "no driver with AF_XDP" --write "${files}/none"
+    rm -r "${files}"
+    printf '%-24s passed: %s frames compared; %s\n' "capture" "${sent}" "$(tail -n 1 "${OUT}/checker")"
+}
+
 # A virtual link otherwise hands the tags over beside the packets, which a network does not.
 keep_tags() { # <namespace> <interface>
     ip netns exec "$1" ethtool -K "$2" txvlan off rxvlan off >/dev/null
@@ -864,6 +985,7 @@ vlan_on_bond() {
     sleep 1
     start_driver a xdp "$1"
     start_driver b xdp "$1" XDPERON_INTERFACE=bond0
+    start_capture capture b "${OUT}/frames"
     (in_space a "${CONTENT}" send "${stream[@]}") >"${OUT}/sender" 2>&1 &
     sender=$!
     (in_space b "${CONTENT}" check "${stream[@]}") >"${OUT}/checker" 2>&1 &
@@ -887,6 +1009,15 @@ vlan_on_bond() {
     wait "${checker}" || fail "vlan: the stream"
     kill -INT "${sender}"
     wait "${sender}" || fail "vlan: the stream's sender"
+    kill -INT "${CAPTURING}"
+    wait "${CAPTURING}" || fail "vlan: the capture's exit: $?"
+    tcpdump -nn -e -r "${OUT}/frames" 2>/dev/null >"${OUT}/shown"
+    rm "${OUT}/frames"
+    for address in 10.98.0.1 10.98.0.2; do
+        (($(grep -c "vlan 100, .* ${address}[.][0-9]* >" "${OUT}/shown") > 100)) ||
+            fail "vlan: captured too little from ${address}"
+    done
+    ! grep -qv "vlan 100, " "${OUT}/shown" || fail "vlan: captured without a tag"
     stop_driver a
     stop_driver b
     printf '%-24s passed: %s\n' "VLAN, bond" "$(tail -n 1 "${OUT}/checker")"
@@ -982,13 +1113,14 @@ run() {
     health) health ;;
     bond) bond ;;
     vlan) vlan ;;
+    capture) capture ;;
     service) service ;;
     unbound) unbound ;;
     *) fail "no test named $1" ;;
     esac
 }
 
-(($#)) || set -- ping stream others contents churn counters queues paths health bond vlan service unbound
+(($#)) || set -- ping stream others contents churn counters queues paths health bond vlan capture service unbound
 for name in "$@"; do
     run "${name}"
 done
