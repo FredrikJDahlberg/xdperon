@@ -67,7 +67,7 @@ static bool queue_next(struct side* sender, const struct side* receiver)
     uint8_t payload[MOST_BYTES];
     const size_t length = length_of(sender, sender->sent);
     contents_write(sender->sent, payload, length);
-    if (!xsk_queue(sender->transport, sender->address.port, &receiver->address, payload, length))
+    if (!xsk_queue(sender->transport, sender->address.port, 0, &receiver->address, payload, length))
     {
         return false;
     }
@@ -146,7 +146,7 @@ static void too_long(struct side* sender, const struct side* receiver)
 {
     static const uint8_t payload[MOST_BYTES + 1];
     CHECK(xsk_max_payload(sender->transport) == MOST_BYTES, "%zu", xsk_max_payload(sender->transport));
-    CHECK(!xsk_queue(sender->transport, sender->address.port, &receiver->address, payload, sizeof(payload)), "queued");
+    CHECK(!xsk_queue(sender->transport, sender->address.port, 0, &receiver->address, payload, sizeof(payload)), "queued");
     CHECK(!sender->transport->send(sender->transport, &receiver->address, payload, sizeof(payload)), "sent");
 }
 
@@ -202,6 +202,14 @@ static void check_counts(const struct side* side, uint64_t full)
           (unsigned long long)counts.interface_dropped);
 }
 
+static void every_port(const struct side* side)
+{
+    for (uint32_t port = 1; port < 65536; ++port)
+    {
+        CHECK(xsk_add_port(side->transport, htons((uint16_t)port)), "port %u: %s", port, xsk_error());
+    }
+}
+
 // What a veth interface sends on one queue arrives on the same one at the other end. One side receives on all of them,
 // while the other sends on each in turn.
 static void every_queue(const char* interface, const char* other_end)
@@ -245,6 +253,7 @@ int main(int count, char** arguments)
     struct side b = { 0 };
     open_side(&a, arguments[1], "10.96.0.1", 1, 0, generic);
     open_side(&b, arguments[2], "10.96.0.2", 2, 0, generic);
+    every_port(&a);
     every_length(&a, &b);
     every_length(&b, &a);
     many_bursts(&a, &b);

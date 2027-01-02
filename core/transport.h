@@ -64,10 +64,10 @@ size_t xsk_max_payload(const struct transport* self);
 bool xsk_add_port(struct transport* self, uint16_t port);
 void xsk_remove_port(struct transport* self, uint16_t port);
 
-// Like send, but from a port of choice, and nothing need leave before xsk_flush. Both also return false, always, for a
-// payload longer than xsk_max_payload.
-bool xsk_queue(struct transport* self, uint16_t from_port, const struct packet_address* to, const uint8_t* payload,
-               size_t length);
+// Like send, but from a port and with a type of service (the IP header's byte) of choice, and nothing need leave
+// before xsk_flush. Both also return false, always, for a payload longer than xsk_max_payload.
+bool xsk_queue(struct transport* self, uint16_t from_port, uint8_t type_of_service, const struct packet_address* to,
+               const uint8_t* payload, size_t length);
 void xsk_flush(struct transport* self);
 
 // Whether that many datagrams can be queued now, for a caller that must queue all of them or none.

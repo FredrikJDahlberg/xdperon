@@ -22,9 +22,10 @@ struct packet_address
     uint16_t port;
 };
 
-// Writes the headers in front of a payload already at frame + PACKET_HEADER_LENGTH; returns the frame's length.
+// Writes the headers in front of a payload already at frame + PACKET_HEADER_LENGTH; returns the frame's length. The type
+// of service is the whole byte: DSCP in the upper six bits, ECN in the others.
 size_t packet_write_headers(uint8_t* frame, const struct packet_address* from, const struct packet_address* to,
-                            size_t payload_length);
+                            uint8_t type_of_service, size_t payload_length);
 
 // Reads a UDP datagram without IP options. Returns false for anything else or a frame cut short.
 bool packet_parse(uint8_t* frame, size_t frame_length, struct packet_address* from, struct packet_address* to,

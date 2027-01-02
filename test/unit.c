@@ -25,8 +25,9 @@ static void headers_round_trip(size_t payload_length)
     memset(frame, 0xab, sizeof(frame));
     const struct packet_address from = { { 2, 0, 0, 0, 0, 1 }, inet_addr("10.0.0.1"), htons(40101) };
     const struct packet_address to = { { 2, 0, 0, 0, 0, 2 }, inet_addr("10.0.0.2"), htons(40100) };
-    const size_t length = packet_write_headers(frame, &from, &to, payload_length);
+    const size_t length = packet_write_headers(frame, &from, &to, 0xb8, payload_length);
     CHECK(length == PACKET_HEADER_LENGTH + payload_length);
+    CHECK(frame[15] == 0xb8);
     CHECK(packet_udp_checksum(frame + 14, 8 + payload_length) == 0);
 
     struct packet_address read_from;
@@ -50,7 +51,7 @@ static void damage_is_noticed(size_t payload_length)
     memset(frame, 0x5a, sizeof(frame));
     const struct packet_address from = { { 2, 0, 0, 0, 0, 1 }, inet_addr("10.0.0.1"), htons(40101) };
     const struct packet_address to = { { 2, 0, 0, 0, 0, 2 }, inet_addr("10.0.0.2"), htons(40100) };
-    const size_t length = packet_write_headers(frame, &from, &to, payload_length);
+    const size_t length = packet_write_headers(frame, &from, &to, 0xb8, payload_length);
     CHECK(packet_intact(frame));
     struct packet_address address;
     uint8_t* payload;
@@ -105,7 +106,7 @@ static void ip_checksum_is_the_standard_one(void)
     uint8_t frame[256] = { 0 };
     const struct packet_address from = { { 0 }, inet_addr("192.168.0.1"), 0 };
     const struct packet_address to = { { 0 }, inet_addr("192.168.0.199"), 0 };
-    packet_write_headers(frame, &from, &to, 0x73 - 28);
+    packet_write_headers(frame, &from, &to, 0, 0x73 - 28);
     CHECK(frame[24] == 0xb8 && frame[25] == 0x61);
 }
 

@@ -238,8 +238,8 @@ bool xsk_has_room(struct transport* base, uint32_t count)
     return true;
 }
 
-bool xsk_queue(struct transport* base, uint16_t from_port, const struct packet_address* to, const uint8_t* payload,
-               size_t length)
+bool xsk_queue(struct transport* base, uint16_t from_port, uint8_t type_of_service, const struct packet_address* to,
+               const uint8_t* payload, size_t length)
 {
     struct xsk_transport* self = (struct xsk_transport*)base;
     if (length > self->max_payload || !xsk_has_room(base, 1))
@@ -258,7 +258,8 @@ bool xsk_queue(struct transport* base, uint16_t from_port, const struct packet_a
     uint8_t* frame = xsk_umem__get_data(self->queues[0].memory, address);
     memcpy(frame + PACKET_HEADER_LENGTH, payload, length);
     struct xdp_desc* descriptor = xsk_ring_prod__tx_desc(&self->tx, index);
-    *descriptor = (struct xdp_desc){ .addr = address, .len = (uint32_t)packet_write_headers(frame, &from, to, length) };
+    const size_t frame_length = packet_write_headers(frame, &from, to, type_of_service, length);
+    *descriptor = (struct xdp_desc){ .addr = address, .len = (uint32_t)frame_length };
     xsk_ring_prod__submit(&self->tx, 1);
     return true;
 }
@@ -270,7 +271,7 @@ void xsk_flush(struct transport* base)
 
 static bool xsk_send(struct transport* base, const struct packet_address* to, const uint8_t* payload, size_t length)
 {
-    if (!xsk_queue(base, ((struct xsk_transport*)base)->local.port, to, payload, length))
+    if (!xsk_queue(base, ((struct xsk_transport*)base)->local.port, 0, to, payload, length))
     {
         return false;
     }

@@ -15,6 +15,7 @@
 #   queues    every byte compared, while the datagrams arrive on two queues at random
 #   paths     a router with a smaller MTU on the way, and datagrams too long for AF_XDP
 #   health    an interface that goes down, comes back, and is replaced while the driver runs
+#   service   the type of service, as a driver's setting and as a channel's
 #   unbound   round trips from sockets bound to no address, and what they cost in system calls
 set -euo pipefail
 
@@ -543,6 +544,34 @@ set_mtu() {
     ip -n "${NETWORK}" link set bridge mtu "$1"
 }
 
+# count_marked <port at the bridge> <UDP port> <type of service>: counts what leaves there for the UDP port, with that
+# type of service and with others
+count_marked() {
+    local match=(u32 match ip protocol 17 0xff match ip dport "$2" 0xffff)
+    ip netns exec "${NETWORK}" tc qdisc add dev "$1" clsact || fail "clsact"
+    ip netns exec "${NETWORK}" tc filter add dev "$1" egress protocol ip prio 1 "${match[@]}" \
+        match ip dsfield "$3" 0xff action ok || fail "service: filter"
+    ip netns exec "${NETWORK}" tc filter add dev "$1" egress protocol ip prio 2 "${match[@]}" action ok ||
+        fail "service: filter"
+}
+all_marked() { # <port at the bridge>
+    local with without
+    with="$(ip netns exec "${NETWORK}" tc -s filter show dev "$1" egress prio 1 |
+        sed -n 's/.* bytes \([0-9]*\) pkt.*/\1/p')"
+    without="$(ip netns exec "${NETWORK}" tc -s filter show dev "$1" egress prio 2 |
+        sed -n 's/.* bytes \([0-9]*\) pkt.*/\1/p')"
+    ((${with:-0} >= 2000 && ${without:--1} == 0)) || fail "service: $1 passed ${with} marked and ${without} not"
+    ip netns exec "${NETWORK}" tc qdisc del dev "$1" clsact
+}
+service() {
+    local PING_CHANNEL="${PING_CHANNEL}|so-tos=184"
+    count_marked to-b 20123 184
+    count_marked to-a 20124 72
+    ping_pong "type of service" xdp xdp 2000 100 AERON_SOCKET_TOS=72
+    all_marked to-b
+    all_marked to-a
+}
+
 STATE="AF_XDP is lost 0, down 1, copying 2, zero-copy 3"
 # has_state <value>: driver b's, within the second or so that it takes to notice
 has_state() {
@@ -747,12 +776,13 @@ run() {
         long_datagrams
         ;;
     health) health ;;
+    service) service ;;
     unbound) unbound ;;
     *) fail "no test named $1" ;;
     esac
 }
 
-(($#)) || set -- ping stream others contents churn counters queues paths health unbound
+(($#)) || set -- ping stream others contents churn counters queues paths health service unbound
 for name in "$@"; do
     run "${name}"
 done

@@ -108,6 +108,7 @@ struct channel
 {
     bool on_xdp;             // or left to Aeron's UDP transport, as AF_XDP cannot carry it
     uint16_t port;           // network byte order
+    uint8_t type_of_service; // for what it sends
     int64_t active_until_ms; // its socket: see receive_from_socket
     struct owner* owner;
     // Its counter, when it is left to the kernel: 1 while it is open. NULL without.
@@ -909,6 +910,7 @@ static int channel_init(aeron_udp_channel_transport_t* transport, struct sockadd
     }
     channel->on_xdp = !reason;
     channel->port = port;
+    channel->type_of_service = params->socket_tos == AERON_NULL_VALUE ? 0 : (uint8_t)params->socket_tos;
     transport->bindings_clientd = channel;
     if (reason)
     {
@@ -967,8 +969,8 @@ static int channel_send(aeron_udp_channel_data_paths_t* data_paths, aeron_udp_ch
     struct packet_address destination = { .ip = to->sin_addr.s_addr, .port = to->sin_port };
     memcpy(destination.mac, peer->mac, PACKET_MAC_LENGTH);
     size_t sent = 0;
-    while (sent < count && xsk_queue(engine.xsk, channel->port, &destination, messages[sent].iov_base,
-                                     messages[sent].iov_len))
+    while (sent < count && xsk_queue(engine.xsk, channel->port, channel->type_of_service, &destination,
+                                     messages[sent].iov_base, messages[sent].iov_len))
     {
         *bytes += (int64_t)messages[sent].iov_len;
         ++sent;

@@ -64,4 +64,4 @@ jobs:
       - name: Run Aeron over it with the memory checker
         run: |
           sudo DRIVER_ENV="LD_PRELOAD=$(gcc -print-file-name=libasan.so)" test/aeron.sh "${AERON}/build/binaries" \
-            build/sanitized/libxdperon_aeron.so build/content ping others contents churn counters queues paths health
+            build/sanitized/libxdperon_aeron.so build/content ping others contents churn counters queues paths health service

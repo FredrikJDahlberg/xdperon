@@ -251,8 +251,9 @@ errors goes up. A client finds the state by the type 7880 and the registration i
 - **Damaged datagrams are dropped**, by their IP and UDP checksums, as the kernel would. A counter shows how many.
   A kernel that sends over a virtual link, such as veth, may leave the checksum unfinished, and then all of its
   datagrams are dropped: turn that off at the sender with `ethtool -K <interface> tx off`.
-- `AERON_SOCKET_SO_RCVBUF` still limits the receiver window, though AF_XDP does not use that buffer. The socket options
-  for the type of service have no effect on what AF_XDP sends.
+- `AERON_SOCKET_SO_RCVBUF` still limits the receiver window, though AF_XDP does not use that buffer.
+- **The type of service is sent as Aeron has it**, from `AERON_SOCKET_TOS` or a channel's `so-tos`, so a network can give
+  Aeron's datagrams priority by their DSCP. The value is that of the whole byte: 184 for expedited forwarding.
 
 ### Which channels are left to the kernel
 

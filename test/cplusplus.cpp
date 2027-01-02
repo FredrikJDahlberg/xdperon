@@ -19,7 +19,7 @@ static bool test_packet()
     const packet_address to = { { 2, 0, 0, 0, 0, 2 }, htonl(0x0a000002), htons(2) };
     uint8_t frame[PACKET_HEADER_LENGTH + 4] = {};
     std::memcpy(frame + PACKET_HEADER_LENGTH, "text", 4);
-    const size_t length = packet_write_headers(frame, &from, &to, 4);
+    const size_t length = packet_write_headers(frame, &from, &to, 0, 4);
 
     packet_address read_from;
     packet_address read_to;
