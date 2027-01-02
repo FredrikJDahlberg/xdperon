@@ -50,8 +50,8 @@ enum
 };
 
 // Counters of the driver's, as its own system counters are, for AeronStat and the like to show. The network thread is
-// their only writer. xdperon_counters.h tells clients that the first has the registration id 0. Those from DAMAGED on
-// are brought up to date once a second, as they take system calls.
+// their only writer. xdperon_counters.h tells clients that the first has the registration id 0. Those from DAMAGED on,
+// but for KERNEL_CHANNELS, are brought up to date once a second, as they take system calls.
 enum counter
 {
     SENT,
