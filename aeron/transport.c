@@ -403,7 +403,7 @@ static int open_engine(aeron_driver_context_t* context)
         {
             close(engine.route);
         }
-        engine.xsk->close(engine.xsk);
+        xsk_close(engine.xsk);
         engine.xsk = NULL;
         return -1;
     }
@@ -446,7 +446,7 @@ static void* reopen(void* unused)
     struct transport* old = engine.xsk;
     engine.xsk = NULL;
     pthread_mutex_unlock(&ports_lock);
-    old->close(old);
+    xsk_close(old);
 
     struct transport* fresh = NULL;
     time_t pause = 1;
@@ -533,14 +533,14 @@ static void close_engine(void)
         printf("aeron: checked those channels' sockets %llu times\n", (unsigned long long)engine.socket_checks);
         if (engine.xsk)
         {
-            engine.xsk->report(engine.xsk);
+            xsk_report(engine.xsk);
         }
         fflush(stdout);
     }
     close(engine.route);
     if (engine.xsk)
     {
-        engine.xsk->close(engine.xsk);
+        xsk_close(engine.xsk);
         engine.xsk = NULL;
     }
 }
@@ -728,7 +728,7 @@ static int poller_poll(aeron_udp_transport_poller_t* poller, struct mmsghdr* mes
     }
     if (engine.working)
     {
-        engine.xsk->poll(engine.xsk, on_datagram, NULL);
+        xsk_poll(engine.xsk, on_datagram, NULL);
         if (engine.received)
         {
             add_to(RECEIVED, engine.received);

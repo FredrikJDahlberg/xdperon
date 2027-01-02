@@ -82,8 +82,8 @@ static void await_all(struct side* sender, struct side* receiver)
     {
         CHECK(time(NULL) < give_up, "%llu of %llu datagrams arrived", (unsigned long long)sender->received,
               (unsigned long long)sender->sent);
-        sender->transport->poll(sender->transport, on_datagram, receiver);
-        receiver->transport->poll(receiver->transport, on_datagram, sender);
+        xsk_poll(sender->transport, on_datagram, receiver);
+        xsk_poll(receiver->transport, on_datagram, sender);
     }
 }
 
@@ -112,7 +112,7 @@ static void fill(struct side* sender, struct side* receiver)
     await_all(sender, receiver);
     for (int i = 0; i < SEND_BUFFERS / 16; ++i) // the last buffers come back
     {
-        sender->transport->poll(sender->transport, on_datagram, receiver);
+        xsk_poll(sender->transport, on_datagram, receiver);
     }
 }
 
@@ -122,7 +122,7 @@ static void many_bursts(struct side* sender, struct side* receiver)
     const time_t give_up = time(NULL) + 20;
     for (int pass = 0; pass < PASSES; ++pass)
     {
-        sender->transport->poll(sender->transport, on_datagram, receiver);
+        xsk_poll(sender->transport, on_datagram, receiver);
         for (int burst = 0; burst < BURSTS; ++burst)
         {
             CHECK(xsk_has_room(sender->transport, BURST), "pass %d, burst %d", pass, burst);
@@ -135,7 +135,7 @@ static void many_bursts(struct side* sender, struct side* receiver)
             {
                 CHECK(time(NULL) < give_up, "%llu of %llu datagrams arrived", (unsigned long long)sender->received,
                       (unsigned long long)sender->sent);
-                receiver->transport->poll(receiver->transport, on_datagram, sender);
+                xsk_poll(receiver->transport, on_datagram, sender);
             }
         }
     }
@@ -147,7 +147,7 @@ static void too_long(struct side* sender, const struct side* receiver)
     static const uint8_t payload[MOST_BYTES + 1];
     CHECK(xsk_max_payload(sender->transport) == MOST_BYTES, "%zu", xsk_max_payload(sender->transport));
     CHECK(!xsk_queue(sender->transport, sender->address.port, 0, &receiver->address, payload, sizeof(payload)), "queued");
-    CHECK(!sender->transport->send(sender->transport, &receiver->address, payload, sizeof(payload)), "sent");
+    CHECK(!xsk_send(sender->transport, &receiver->address, payload, sizeof(payload)), "sent");
 }
 
 static void ignore(void* context, const struct packet_address* from, const struct packet_address* to, uint8_t* payload,
@@ -168,7 +168,7 @@ static void overload(struct side* sender, const struct side* receiver)
     {
         CHECK(time(NULL) < give_up, "only %d datagrams sent", sent);
         sent += queue_next(sender, receiver);
-        sender->transport->poll(sender->transport, ignore, NULL);
+        xsk_poll(sender->transport, ignore, NULL);
     }
     struct xsk_counts counts;
     xsk_count(receiver->transport, &counts);
@@ -226,11 +226,11 @@ static void every_queue(const char* interface, const char* other_end)
             fill(&a, &b);
         }
         check_counts(&a, ROUNDS);
-        a.transport->close(a.transport);
+        xsk_close(a.transport);
     }
     check_counts(&b, 0);
-    b.transport->report(b.transport);
-    b.transport->close(b.transport);
+    xsk_report(b.transport);
+    xsk_close(b.transport);
     printf("%llu datagrams compared\n", (unsigned long long)a.received);
 }
 
@@ -270,8 +270,8 @@ int main(int count, char** arguments)
     {
         overload(&a, &b);
     }
-    a.transport->close(a.transport);
-    b.transport->close(b.transport);
+    xsk_close(a.transport);
+    xsk_close(b.transport);
     printf("%llu datagrams compared\n", (unsigned long long)(a.received + b.received));
     return 0;
 }

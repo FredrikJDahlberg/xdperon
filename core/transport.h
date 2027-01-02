@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // The interface of libxdperon.a: one UDP endpoint over AF_XDP. For one thread; polling and sending do not block.
-// struct transport is apart from AF_XDP, so that a program can put another kind of socket behind it.
 #ifndef XDPERON_TRANSPORT_H
 #define XDPERON_TRANSPORT_H
 
@@ -36,21 +35,22 @@ struct transport_options
 typedef void (*transport_handler)(void* context, const struct packet_address* from, const struct packet_address* to,
                                   uint8_t* payload, size_t length);
 
-struct transport
-{
-    // Polls once, giving each datagram received to the handler. The handler may send.
-    void (*poll)(struct transport* self, transport_handler handler, void* context);
-    // Returns false when there is no room; try again after a poll.
-    bool (*send)(struct transport* self, const struct packet_address* to, const uint8_t* payload, size_t length);
-    // Prints counters that explain missing datagrams.
-    void (*report)(struct transport* self);
-    void (*close)(struct transport* self);
-};
+struct transport;
 
 // Returns NULL when it cannot open, and xsk_error() says why. Without a local port it receives nothing until one is
 // added.
 struct transport* xsk_open(const struct transport_options* options);
 const char* xsk_error(void);
+void xsk_close(struct transport* self);
+
+// Polls once, giving each datagram received to the handler. The handler may send.
+void xsk_poll(struct transport* self, transport_handler handler, void* context);
+
+// Returns false when there is no room; try again after a poll.
+bool xsk_send(struct transport* self, const struct packet_address* to, const uint8_t* payload, size_t length);
+
+// Prints counters that explain missing datagrams.
+void xsk_report(struct transport* self);
 
 // What was opened: the interface, its queues, and whether it is zero-copy.
 const char* xsk_description(const struct transport* self);
@@ -64,7 +64,7 @@ size_t xsk_max_payload(const struct transport* self);
 bool xsk_add_port(struct transport* self, uint16_t port);
 void xsk_remove_port(struct transport* self, uint16_t port);
 
-// Like send, but from a port and with a type of service (the IP header's byte) of choice, and nothing need leave
+// Like xsk_send, but from a port and with a type of service (the IP header's byte) of choice, and nothing need leave
 // before xsk_flush. Both also return false, always, for a payload longer than xsk_max_payload.
 bool xsk_queue(struct transport* self, uint16_t from_port, uint8_t type_of_service, const struct packet_address* to,
                const uint8_t* payload, size_t length);

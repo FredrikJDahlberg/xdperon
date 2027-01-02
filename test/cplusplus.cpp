@@ -47,7 +47,7 @@ static bool test_transport()
     transport* opened = xsk_open(&options);
     if (opened)
     {
-        opened->close(opened);
+        xsk_close(opened);
         return failed("opened an interface that does not exist");
     }
     return std::strstr(xsk_error(), "none") || failed("xsk_error");

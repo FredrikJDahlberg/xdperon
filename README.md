@@ -167,8 +167,8 @@ sudo build/datagrams ens5 40201 10.0.0.12 40200 "a text"   # on the other host
 - **The caller finds MAC addresses**, with `resolve_mac` or by learning them from what arrives, as `core/peers.h` does.
 - **A payload that does not fit the interface's MTU is refused.** `xsk_max_payload` gives the most, from the MTU at the
   time of opening, 3,798 bytes at the most. A smaller MTU further on is for the caller to know.
-- **The library prints nothing** but in `report`. `xsk_error` says why something failed, and `xsk_description` what was
-  opened. libbpf's own messages go where the program sends them.
+- **The library prints nothing** but in `xsk_report`. `xsk_error` says why something failed, and `xsk_description` what
+  was opened. libbpf's own messages go where the program sends them.
 - **It does not reserve ports.** The kernel may give the same one to another program.
 
 ## With Aeron
