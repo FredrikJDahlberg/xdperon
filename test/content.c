@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <time.h>
 
+#include "aeron_client_error.h"
 #include "aeronc.h"
 
 #include "../src/tool.h"
@@ -51,22 +52,63 @@ static void on_message(void* context, const uint8_t* buffer, size_t length, aero
     ++received;
 }
 
-static uint64_t check(aeron_t* aeron, const char* channel, int32_t stream, uint64_t messages, size_t fragments)
+// Whether to ask the driver again: it refuses a channel for a moment while it still closes the last one on that port.
+static bool is_still_closing(time_t give_up)
 {
-    aeron_async_add_subscription_t* adding;
+    return aeron_errcode() == -AERON_ERROR_CODE_RESOURCE_TEMPORARILY_UNAVAILABLE && time(NULL) <= give_up;
+}
+
+static aeron_subscription_t* subscribe(aeron_t* aeron, const char* channel, int32_t stream)
+{
+    const time_t give_up = time(NULL) + PATIENCE_S;
+    aeron_async_add_subscription_t* adding = NULL;
     aeron_subscription_t* subscription = NULL;
-    if (aeron_async_add_subscription(&adding, aeron, channel, stream, NULL, NULL, NULL, NULL) < 0)
-    {
-        fail("cannot subscribe: %s", aeron_errmsg());
-    }
     while (!subscription)
     {
+        if (!adding && aeron_async_add_subscription(&adding, aeron, channel, stream, NULL, NULL, NULL, NULL) < 0)
+        {
+            fail("cannot subscribe: %s", aeron_errmsg());
+        }
         if (aeron_async_add_subscription_poll(&subscription, adding) < 0)
         {
-            fail("subscription: %s", aeron_errmsg());
+            if (!is_still_closing(give_up))
+            {
+                fail("subscription: %s", aeron_errmsg());
+            }
+            adding = NULL; // the client frees it
         }
         sched_yield();
     }
+    return subscription;
+}
+
+static aeron_exclusive_publication_t* publish(aeron_t* aeron, const char* channel, int32_t stream)
+{
+    const time_t give_up = time(NULL) + PATIENCE_S;
+    aeron_async_add_exclusive_publication_t* adding = NULL;
+    aeron_exclusive_publication_t* publication = NULL;
+    while (!publication)
+    {
+        if (!adding && aeron_async_add_exclusive_publication(&adding, aeron, channel, stream) < 0)
+        {
+            fail("cannot publish: %s", aeron_errmsg());
+        }
+        if (aeron_async_add_exclusive_publication_poll(&publication, adding) < 0)
+        {
+            if (!is_still_closing(give_up))
+            {
+                fail("publication: %s", aeron_errmsg());
+            }
+            adding = NULL; // the client frees it
+        }
+        sched_yield();
+    }
+    return publication;
+}
+
+static uint64_t check(aeron_t* aeron, const char* channel, int32_t stream, uint64_t messages, size_t fragments)
+{
+    aeron_subscription_t* subscription = subscribe(aeron, channel, stream);
     aeron_fragment_assembler_t* assembler;
     if (aeron_fragment_assembler_create(&assembler, on_message, NULL) < 0)
     {
@@ -106,20 +148,7 @@ static uint64_t leave(aeron_t* aeron, const char* channel, int32_t stream, uint6
 
 static uint64_t send(aeron_t* aeron, const char* channel, int32_t stream, uint64_t messages)
 {
-    aeron_async_add_exclusive_publication_t* adding;
-    aeron_exclusive_publication_t* publication = NULL;
-    if (aeron_async_add_exclusive_publication(&adding, aeron, channel, stream) < 0)
-    {
-        fail("cannot publish: %s", aeron_errmsg());
-    }
-    while (!publication)
-    {
-        if (aeron_async_add_exclusive_publication_poll(&publication, adding) < 0)
-        {
-            fail("publication: %s", aeron_errmsg());
-        }
-        sched_yield();
-    }
+    aeron_exclusive_publication_t* publication = publish(aeron, channel, stream);
     time_t give_up = time(NULL) + PATIENCE_S;
     uint64_t sent = 0;
     while (running && (!messages || sent < messages))
