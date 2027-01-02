@@ -26,7 +26,8 @@ const char tool_name[] = "xdperon-check";
 
 enum
 {
-    QUEUE_MEMORY_MB = 8,   // for each queue, and once more for sending
+    MOST_CARDS = 4,        // the ports of a bond, as Aeron's transport takes them
+    QUEUE_MEMORY_MB = 8,   // for each queue, and once more on each interface for sending
     ETHERNET_MTU = 1500,
     MOST_MTU = 3498,       // what fits the 3,512 bytes or so that drivers leave of a page; Amazon's ENA takes 3,502
     XDP_REDIRECT_BIT = 2,  // of the kernel's NETDEV_XDP_ACT_..., which older headers do not have
@@ -126,7 +127,7 @@ static uint64_t read_capabilities(void)
     return effective;
 }
 
-static void check_privileges(uint32_t queues)
+static void check_privileges(uint32_t queues, uint32_t cards)
 {
     static const struct
     {
@@ -153,7 +154,7 @@ static void check_privileges(uint32_t queues)
     }
 
     struct rlimit limit;
-    const rlim_t memory = (rlim_t)(queues + 1) * QUEUE_MEMORY_MB;
+    const rlim_t memory = (rlim_t)(queues + cards) * QUEUE_MEMORY_MB;
     if (held >> CAP_IPC_LOCK & 1 || (getrlimit(RLIMIT_MEMLOCK, &limit) == 0 &&
                                      (limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur >> 20 >= memory)))
     {
@@ -163,6 +164,27 @@ static void check_privileges(uint32_t queues)
     {
         FAIL("memory: may lock %llu MB, and %llu are needed for packets: raise the limit, ulimit -l",
              (unsigned long long)(limit.rlim_cur >> 20), (unsigned long long)memory);
+    }
+}
+
+// Aeron's transport uses each port of a bond, so each is checked.
+static void check_bond(const char* bond)
+{
+    const char* fault = find_bond_fault(bond);
+    if (fault)
+    {
+        FAIL("bond: %s cannot be followed from port to port: %s", bond, fault);
+        return;
+    }
+    char active[IFNAMSIZ + 1] = "";
+    read_bond(bond, "active_slave", active, sizeof(active));
+    if (*active)
+    {
+        OK("bond: %s uses %s now. Aeron's transport follows it, and xdperon-ping takes one port only", bond, active);
+    }
+    else
+    {
+        FAIL("bond: %s uses no port now", bond);
     }
 }
 
@@ -185,16 +207,6 @@ static bool check_interface(const struct settings* settings)
     else
     {
         FAIL("interface: %s is down", interface);
-    }
-    if (is_bond(interface))
-    {
-        FAIL("interface: %s is a bond, where AF_XDP would lose everything: use --interface with its active port, and "
-             "--address-interface %s",
-             interface, interface);
-    }
-    else if (has_attribute(interface, "master/bonding"))
-    {
-        WARN("interface: %s is in a bond, and AF_XDP stays on it when the bond changes to another port", interface);
     }
     return true;
 }
@@ -424,28 +436,73 @@ static struct settings read_settings(int argc, char** argv)
     return settings;
 }
 
+// What is opened: the interface named, or a port of the bond that is. Returns the queues received on.
+static uint32_t check_card(struct settings* settings, int kernel)
+{
+    if (!check_interface(settings))
+    {
+        return 0;
+    }
+    check_address(settings);
+    check_mtu(settings->transport.interface);
+    const uint32_t queues = check_queues(&settings->transport);
+    check_xdp(&settings->transport, kernel);
+    return queues;
+}
+
 int main(int argc, char** argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct settings settings = read_settings(argc, argv);
     const int kernel = check_kernel();
-    if (check_interface(&settings))
+    const char* interface = settings.transport.interface;
+    char names[512] = "";
+    if (is_bond(interface))
     {
-        check_address(&settings);
-        check_mtu(settings.transport.interface);
-        check_privileges(check_queues(&settings.transport));
-        check_xdp(&settings.transport, kernel);
-        if (settings.transport.generic_xdp && settings.transport.copy == COPY_ZERO)
+        check_bond(interface);
+        read_bond(interface, "slaves", names, sizeof(names));
+    }
+    else
+    {
+        snprintf(names, sizeof(names), "%s", interface);
+        if (has_attribute(interface, "master/bonding"))
         {
-            FAIL("zero-copy: required, which generic XDP never has");
+            WARN("bond: %s is in one, and AF_XDP stays on it when the bond changes to another port: name the bond",
+                 interface);
         }
-        if (settings.open && !failures)
+    }
+
+    const char* cards[MOST_CARDS];
+    int count = 0;
+    char* rest = NULL;
+    for (char* name = strtok_r(names, " ", &rest); name && count < MOST_CARDS; name = strtok_r(NULL, " ", &rest))
+    {
+        cards[count++] = name;
+    }
+    uint32_t queues = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        settings.transport.interface = cards[i];
+        queues += check_card(&settings, kernel);
+    }
+    if (queues)
+    {
+        check_privileges(queues, (uint32_t)count);
+    }
+    if (settings.transport.generic_xdp && settings.transport.copy == COPY_ZERO)
+    {
+        FAIL("zero-copy: required, which generic XDP never has");
+    }
+    if (settings.open && failures)
+    {
+        say("-", "opening: not tried, because of the above");
+    }
+    else if (settings.open)
+    {
+        for (int i = 0; i < count; ++i)
         {
+            settings.transport.interface = cards[i];
             check_opening(&settings.transport);
-        }
-        else if (settings.open)
-        {
-            say("-", "opening: not tried, because of the above");
         }
     }
     printf("%s: %d to put right, %d to know about\n", failures ? "not ready" : "ready", failures, warnings);

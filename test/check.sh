@@ -99,17 +99,24 @@ expect "too many queues" 1 "^FAIL +queues: 17" "${CHECK}" --interface wide
 expect "one of many queues" 0 "^warn +queues: only .* queue 3 of 17" "${CHECK}" --interface wide --queue 3
 ip -n "${SPACE}" link set wide down
 expect "down" 1 "^FAIL +interface: wide is down" "${CHECK}" --interface wide --queue 3
-if ip -n "${SPACE}" link add bond0 type bond mode active-backup 2>/dev/null; then
-    ip -n "${SPACE}" link add port type veth peer name port-end
-    ip -n "${SPACE}" link set port-end up
-    ip -n "${SPACE}" link set port master bond0
+if ip -n "${SPACE}" link add bond0 type bond mode active-backup miimon 50 2>/dev/null; then
+    for port in port1 port2; do
+        ip -n "${SPACE}" link add "${port}" type veth peer name "${port}-end"
+        ip -n "${SPACE}" link set "${port}-end" up
+        ip -n "${SPACE}" link set "${port}" master bond0
+    done
     ip -n "${SPACE}" addr add 10.92.0.1/24 dev bond0
     ip -n "${SPACE}" link set bond0 up
-    expect "bond" 1 "^FAIL +interface: bond0 is a bond" "${CHECK}" --interface bond0
+    sleep 1
+    expect "bond" 0 "^ok +bond: bond0 uses port1 now" "${CHECK}" --interface bond0 --open
+    (($(grep -cE "^warn +opening: port[12] queue 0, native XDP" "${OUT}") == 2)) || fail "bond: not both ports opened"
     refuses "bond" --interface bond0
     grep -q "bond0 is a bond" "${OUT}" || fail "bond: no reason"
-    expect "port of a bond" 0 "^warn +interface: port is in a bond" \
-        "${CHECK}" --interface port --address-interface bond0 --open
+    expect "port of a bond" 0 "^warn +bond: port1 is in one" \
+        "${CHECK}" --interface port1 --address-interface bond0 --open
+    ip -n "${SPACE}" link add shared type bond mode balance-rr
+    ip -n "${SPACE}" link set shared up
+    expect "bond of another mode" 1 "^FAIL +bond: shared .* not active-backup" "${CHECK}" --interface shared
 else
     echo "check, bond: skipped, as this kernel has none"
 fi

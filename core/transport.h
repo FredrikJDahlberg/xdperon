@@ -105,6 +105,13 @@ bool is_interface_up(const char* interface);
 // Whether the interface is a bond. AF_XDP opens on one and then loses all that arrives, which is on its ports' queues.
 bool is_bond(const char* interface);
 
+// Reads one of a bond's settings, such as "mode", as the kernel shows it, without the line's end.
+bool read_bond(const char* bond, const char* setting, char* text, size_t size);
+
+// Why AF_XDP cannot follow this bond from port to port, or NULL if it can. It is to use one port at a time, each with a
+// MAC address that it keeps.
+const char* find_bond_fault(const char* bond);
+
 // Whether address_interface is a VLAN on the interface, or has one in between. AF_XDP cannot carry its datagrams: the
 // network card may take the tag off before the XDP program sees them, and what is sent would have none.
 bool is_behind_vlan(const char* address_interface, const char* interface);
