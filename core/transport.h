@@ -75,7 +75,7 @@ bool xsk_has_room(struct transport* self, uint32_t count);
 
 enum xsk_state
 {
-    XSK_LOST,      // the interface is gone, or the XDP program was taken off it: only opening anew helps
+    XSK_LOST,      // the interface is gone, or the XDP program was taken off it: close this one and open another
     XSK_DOWN,      // the interface is down, and AF_XDP goes on when it is up again
     XSK_COPYING,   // works, without zero-copy
     XSK_ZERO_COPY  // works
@@ -98,6 +98,9 @@ void xsk_count(struct transport* self, struct xsk_counts* counts);
 
 // Reads the interface's IPv4 address, in network byte order. Returns false, with errno set, when it has none.
 bool find_interface_ip(const char* interface, uint32_t* ip);
+
+// Whether the interface is there and up.
+bool is_interface_up(const char* interface);
 
 // Whether address_interface is a VLAN on the interface, or has one in between. AF_XDP cannot carry its datagrams: the
 // network card may take the tag off before the XDP program sees them, and what is sent would have none.

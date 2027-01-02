@@ -110,7 +110,8 @@ struct xsk_transport
     uint64_t wake_failures;
     int wake_error;        // the last one
     int drops[DROP_FILES]; // open files, or -1
-    uint64_t drops_before; // when the transport was opened
+    uint64_t drop_counts[DROP_FILES]; // last read: they cannot be when the interface is gone
+    uint64_t drops_before;            // when the transport was opened
 };
 
 __attribute__((format(printf, 1, 2))) static bool failed(const char* format, ...)
@@ -326,7 +327,7 @@ static struct xdp_statistics read_statistics(const struct xsk_transport* self)
 }
 
 // Read from files, as asking over netlink would wait for whoever is changing a network setting.
-static uint64_t read_interface_drops(const struct xsk_transport* self)
+static uint64_t read_interface_drops(struct xsk_transport* self)
 {
     uint64_t total = 0;
     for (int i = 0; i < DROP_FILES; ++i)
@@ -336,8 +337,9 @@ static uint64_t read_interface_drops(const struct xsk_transport* self)
         if (length > 0)
         {
             text[length] = '\0';
-            total += strtoull(text, NULL, 10);
+            self->drop_counts[i] = strtoull(text, NULL, 10);
         }
+        total += self->drop_counts[i];
     }
     return total;
 }
@@ -393,7 +395,7 @@ static bool has_queue(const struct xsk_transport* self, uint32_t id)
 
 void xsk_count(struct transport* base, struct xsk_counts* counts)
 {
-    const struct xsk_transport* self = (struct xsk_transport*)base;
+    struct xsk_transport* self = (struct xsk_transport*)base;
     const struct xdp_statistics statistics = read_statistics(self);
     *counts = (struct xsk_counts){ .state = read_state(self),
                                    .wake_failures = self->wake_failures,

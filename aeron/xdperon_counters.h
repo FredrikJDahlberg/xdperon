@@ -23,7 +23,7 @@ enum
 #define XDPERON_LABEL "xdperon: "
 
 // The registration id of the counter that tells whether AF_XDP works, and its values. At XDPERON_LOST the kernel
-// carries everything until the driver is started again.
+// carries everything until the driver can open AF_XDP again.
 #define XDPERON_STATE_ID 11
 enum xdperon_state
 {

@@ -214,7 +214,7 @@ The driver's counters, which `AeronStat` shows while it runs, include xdperon's 
 | packets dropped by the interface, of any traffic | The same with zero-copy, where the network card drops them; other traffic's count too |
 | datagrams dropped, for a channel just closed | Harmless |
 | times that no send buffer was free | The network card does not keep up |
-| AF_XDP is lost 0, down 1, copying 2, zero-copy 3 | **The one to watch.** At 0 the kernel carries everything until the driver is started again, as when the interface was replaced; at 1 the interface is down |
+| AF_XDP is lost 0, down 1, copying 2, zero-copy 3 | **The one to watch.** At 0 the kernel carries everything, as when the interface was replaced: see below; at 1 the interface is down |
 | times that the kernel refused to send for AF_XDP | Grows when AF_XDP is lost |
 
 The network thread writes them. The sent and received ones are exact at any moment; the others may be a second old. That
@@ -243,6 +243,11 @@ errors goes up. A client finds the state by the type 7880 and the registration i
 - **A channel's socket is looked at every few milliseconds**, as each look is a system call, and on every pass while it
   has something to give. So the first datagram that comes that way may wait: one from this host to its own address, or
   one that arrives on another queue than `XDPERON_QUEUE`.
+- **AF_XDP comes back by itself** when its interface was taken away and another of the same name came, or when the XDP
+  program was taken off. Until then the kernel carries everything. The driver notices within a second and tries once the
+  interface is up with the address that it had. If that fails, the reason is in Aeron's error log, and the driver tries
+  again after 1 s, 2 s and so on up to 64 s, as each attempt can interrupt the interface. An interface that returns with
+  another name or address needs a restart of the driver.
 - **Damaged datagrams are dropped**, by their IP and UDP checksums, as the kernel would. A counter shows how many.
   A kernel that sends over a virtual link, such as veth, may leave the checksum unfinished, and then all of its
   datagrams are dropped: turn that off at the sender with `ethtool -K <interface> tx off`.

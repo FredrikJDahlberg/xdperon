@@ -547,7 +547,7 @@ STATE="AF_XDP is lost 0, down 1, copying 2, zero-copy 3"
 # has_state <value>: driver b's, within the second or so that it takes to notice
 has_state() {
     local value
-    for _ in $(seq 30); do
+    for _ in $(seq 40); do
         value="$(shown b "${STATE}")"
         [[ "${value}" != "$1" ]] || return 0
         sleep 0.1
@@ -578,21 +578,92 @@ health() {
     ip -n "${B}" link del veth-b
     has_state 0
     logged "${LOST}" || fail "health: lost, and not logged"
+    new_interface
+    ip -n "${B}" link set veth-b up
+    has_state 2
+    sleep 2 # until a has forgotten the old one's MAC address
+    round_trips "health, replaced" 100
+    at_least b 3000 "datagrams received by AF_XDP"
+    stop_driver a
+    stop_driver b
+    grep -q "^xsk: opened again: veth-b queue 0 to 1, native XDP, copy mode" "${OUT}/driver-b" ||
+        fail "health: the driver did not say that it opened AF_XDP again"
+    recovery
+    printf '%-24s passed\n' "health"
+}
+
+# b's interface, as another one of the same name, which is still down
+new_interface() {
     ip link add veth-b netns "${B}" numrxqueues 2 numtxqueues 2 type veth peer name to-b netns "${NETWORK}" \
         numrxqueues 1 numtxqueues 2
     ip netns exec "${NETWORK}" ethtool -L to-b tx 1
     ip -n "${B}" addr add 10.98.0.2/24 dev veth-b
-    ip -n "${B}" link set veth-b up
     ip -n "${NETWORK}" link set to-b master bridge up
     ip netns exec "${B}" ethtool -K veth-b tx off >/dev/null
     ip -n "${A}" neigh flush dev veth-a
-    sleep 2 # until a has forgotten the old one's MAC address
-    round_trips "health, replaced" 100
-    at_least b 1000 "datagrams received by the kernel"
+}
+
+# A stream goes on while the interface is replaced, over and over, and every byte must be right.
+recovery() {
+    rm -f "${OUT}"/*
+    start_driver a xdp
+    start_driver b xdp
+    local stream=(10.98.0.2 20140 5000 1 0 1000) sender checker before
+    (in_space a "${CONTENT}" send "${stream[@]}") >"${OUT}/sender" 2>&1 &
+    sender=$!
+    (in_space b "${CONTENT}" check "${stream[@]}") >"${OUT}/checker" 2>&1 &
+    checker=$!
+    sleep 1
+    for _ in 1 2 3; do
+        at_least b 100 "datagrams received by AF_XDP"
+        ip -n "${B}" link del veth-b
+        has_state 0
+        new_interface
+        ip -n "${B}" link set veth-b up
+        has_state 2
+        before="$(shown b "datagrams received by AF_XDP")"
+        sleep 1
+        at_least b $((before + 100)) "datagrams received by AF_XDP"
+    done
+
+    # One that AF_XDP cannot open at first, and a channel that is opened meanwhile.
+    ip -n "${B}" link del veth-b
+    has_state 0
+    new_interface
+    ip -n "${B}" link set veth-b mtu 9000
+    ip -n "${NETWORK}" link set to-b mtu 9000
+    ip -n "${B}" link set veth-b up
+    (in_space b "${BINARIES}/cpong" -c "${PING_CHANNEL}" -C "${PONG_CHANNEL}") >"${OUT}/pong" 2>&1 &
+    local pong=$!
+    sleep 2
+    has_state 0
+    logged "cannot open AF_XDP again: .*its MTU is 9000" || fail "recovery: no reason logged"
+    ip -n "${NETWORK}" link set to-b mtu 1500
+    ip -n "${B}" link set veth-b mtu 1500
+    sleep 4 # the pause may have grown to that
+    has_state 2
+    (in_space a timeout 20 "${BINARIES}/cping" -c "${PING_CHANNEL}" -C "${PONG_CHANNEL}" -m 2000 -w 10) \
+        >"${OUT}/ping" 2>&1 || fail "recovery: ping"
+    kill -INT "${pong}"
+    wait "${pong}" || true
+    kill -INT "${checker}" || fail "recovery: the stream ended"
+    wait "${checker}" || fail "recovery: the stream"
+    kill -INT "${sender}"
+    wait "${sender}" || fail "recovery: the stream's sender"
+
+    # Stopped while AF_XDP is lost
+    ip -n "${B}" link del veth-b
     has_state 0
     stop_driver a
-    stop_driver b
-    printf '%-24s passed\n' "health"
+    kill -INT "${DRIVER[b]}"
+    for _ in $(seq 50); do
+        kill -0 "${DRIVER[b]}" 2>/dev/null || break
+        sleep 0.1
+    done
+    ! kill -0 "${DRIVER[b]}" 2>/dev/null || fail "recovery: the driver does not stop"
+    wait "${DRIVER[b]}" || (($? == 2)) || fail "recovery: the driver's exit"
+    new_interface
+    ip -n "${B}" link set veth-b up
 }
 
 # refused <name> <message> <variables...>

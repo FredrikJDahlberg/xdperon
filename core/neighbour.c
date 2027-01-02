@@ -40,6 +40,19 @@ bool find_interface_ip(const char* interface, uint32_t* ip)
     return found;
 }
 
+bool is_interface_up(const char* interface)
+{
+    struct ifreq request = { 0 };
+    strncpy(request.ifr_name, interface, IFNAMSIZ - 1);
+    const int any = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    const bool up = any >= 0 && ioctl(any, SIOCGIFFLAGS, &request) == 0 && request.ifr_flags & IFF_UP;
+    if (any >= 0)
+    {
+        close(any);
+    }
+    return up;
+}
+
 static bool is_vlan(const char* interface)
 {
     char path[128];
