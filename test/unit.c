@@ -44,6 +44,29 @@ static void headers_round_trip(size_t payload_length)
     CHECK(!packet_parse(frame, length, &read_from, &read_to, &payload, &read_length));
 }
 
+static void tags_come_and_go(void)
+{
+    uint8_t frame[256] = { 0 };
+    uint8_t plain[256] = { 0 };
+    const struct packet_address from = { { 2, 0, 0, 0, 0, 1 }, inet_addr("10.0.0.1"), htons(40101) };
+    const struct packet_address to = { { 2, 0, 0, 0, 0, 2 }, inet_addr("10.0.0.2"), htons(40100) };
+    size_t length = packet_write_headers(plain, &from, &to, 0, 20);
+    packet_write_headers(frame + PACKET_TAG_LENGTH, &from, &to, 0, 20);
+    packet_tag(frame, 4094);
+    CHECK(memcmp(frame, plain, 12) == 0 && memcmp(frame + 12, (const uint8_t[]){ 0x81, 0, 0x0f, 0xfe, 8, 0 }, 6) == 0);
+
+    frame[14] |= 0xe0; // a priority, which is no part of the VLAN's number
+    size_t tagged = length + PACKET_TAG_LENGTH;
+    uint16_t vlan;
+    CHECK(packet_untag(frame, &tagged, &vlan) == frame + PACKET_TAG_LENGTH && vlan == 4094 && tagged == length);
+    CHECK(memcmp(frame + PACKET_TAG_LENGTH, plain, length) == 0);
+
+    CHECK(packet_untag(plain, &length, &vlan) == plain && vlan == 0);
+    size_t cut = 17;
+    packet_tag(frame, 5);
+    CHECK(packet_untag(frame, &cut, &vlan) == frame && vlan == 0 && cut == 17);
+}
+
 // Whatever bit changes behind the Ethernet header, the datagram is refused.
 static void damage_is_noticed(size_t payload_length)
 {
@@ -191,6 +214,7 @@ int main(void)
     the_newest_peers_are_kept();
     headers_round_trip(24);
     headers_round_trip(101);
+    tags_come_and_go();
     damage_is_noticed(24);
     damage_is_noticed(101);
     damage_is_noticed(103);

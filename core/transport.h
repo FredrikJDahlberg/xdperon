@@ -21,6 +21,7 @@ struct transport_options
     const char* interface;
     uint32_t local_ip;   // network byte order
     uint16_t local_port; // network byte order
+    uint16_t vlan;       // that the address is on, see find_vlan, or 0
     int queue; // of the interface, or ALL_QUEUES
     int busy_poll_us; // 0 leaves receive processing to interrupts
     bool generic_xdp; // the kernel's slow XDP path, for drivers without XDP
@@ -56,8 +57,8 @@ void xsk_report(struct transport* self);
 const char* xsk_description(const struct transport* self);
 
 // The longest payload that can be sent: what fits the MTU that the interface had when the transport was opened, and
-// 3,798 bytes at the most. Longer ones that arrive are left to the kernel. A path through routers may take less: they
-// drop what is too long, as nothing is fragmented, and only the kernel is told.
+// 3,798 bytes at the most, or 3,794 on a VLAN. Longer ones that arrive are left to the kernel. A path through routers
+// may take less: they drop what is too long, as nothing is fragmented, and only the kernel is told.
 size_t xsk_max_payload(const struct transport* self);
 
 // One AF_XDP socket serves many ports of its local address. These two may be called from any thread.
@@ -112,9 +113,12 @@ bool read_bond(const char* bond, const char* setting, char* text, size_t size);
 // MAC address that it keeps.
 const char* find_bond_fault(const char* bond);
 
-// Whether address_interface is a VLAN on the interface, or has one in between. AF_XDP cannot carry its datagrams: the
-// network card may take the tag off before the XDP program sees them, and what is sent would have none.
-bool is_behind_vlan(const char* address_interface, const char* interface);
+// The VLAN that the datagrams of address_interface are on when they pass the interface: 0 without one, and -1 for a
+// VLAN within a VLAN, which AF_XDP cannot carry here.
+int find_vlan(const char* address_interface, const char* interface);
+
+// Whether the network card takes VLAN tags off what it receives. Nothing on a VLAN reaches AF_XDP then.
+bool strips_tags(const char* interface);
 
 // Fills in the MAC address of an IPv4 neighbour on the interface, asking for it if need be.
 bool resolve_mac(const char* interface, struct packet_address* peer);

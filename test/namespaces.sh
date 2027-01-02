@@ -95,21 +95,76 @@ done
 ip -n xdperon-a addr add 10.99.0.1/24 dev veth-a
 ip -n xdperon-b addr add 10.99.0.2/24 dev veth-b
 
-# One on a VLAN is refused, also below a bridge: AF_XDP would answer without the tag.
-ip -n xdperon-b link add link veth-b name tagged type vlan id 100
+# An address on a VLAN, also below a bridge. Cards that take the tags off are refused, and so is a VLAN within a VLAN.
+for side in a b; do
+    ip -n "xdperon-${side}" link add link "veth-${side}" name tagged type vlan id 100
+    ip -n "xdperon-${side}" link set tagged up
+    ip -n "xdperon-${side}" addr flush dev "veth-${side}"
+done
+ip -n xdperon-a addr add 10.99.0.1/24 dev tagged
 ip -n xdperon-b link add over type bridge
-ip -n xdperon-b addr add 10.96.0.2/24 dev tagged
+ip -n xdperon-b link set over up
+ip -n xdperon-b addr add 10.99.0.2/24 dev tagged
 for holder in tagged over; do
     if ip netns exec xdperon-b timeout 5 "${PING}" pong --interface veth-b --transport xdp \
-        --address-interface "${holder}" >"${OUT}/vlan" 2>&1 || ! grep -q "${holder} is on a VLAN" "${OUT}/vlan"; then
-        fail "an address on a VLAN was not refused: ${holder}"
+        --address-interface "${holder}" >"${OUT}/vlan" 2>&1 ||
+        ! grep -q "ethtool -K veth-b rxvlan off" "${OUT}/vlan"; then
+        fail "a card that takes tags off was not refused: ${holder}"
     fi
     ip -n xdperon-b addr flush dev tagged
     ip -n xdperon-b link set tagged master over
-    ip -n xdperon-b addr replace 10.96.0.2/24 dev over
+    ip -n xdperon-b addr replace 10.99.0.2/24 dev over
 done
+# A virtual link otherwise hands the tags over beside the packets, which a network does not.
+ip netns exec xdperon-a ethtool -K veth-a txvlan off rxvlan off >/dev/null
+ip netns exec xdperon-b ethtool -K veth-b txvlan off rxvlan off >/dev/null
+run "xdp, VLAN below a bridge" "--transport xdp --address-interface over" "--transport xdp --address-interface tagged"
 ip -n xdperon-b link del over
+ip -n xdperon-b addr add 10.99.0.2/24 dev tagged
+run "xdp, VLAN"           "--transport xdp --address-interface tagged" "--transport xdp --address-interface tagged"
+run "xdp, VLAN, 1458 B"   "--transport xdp --address-interface tagged" \
+    "--transport xdp --address-interface tagged --size 1458"
+run "udp to xdp, VLAN"    "--transport xdp --address-interface tagged" "--transport udp --address-interface tagged"
+run "xdp to udp, VLAN"    "--transport udp --address-interface tagged" "--transport xdp --address-interface tagged"
+run "xdp, VLAN, generic"  "--transport xdp --address-interface tagged --generic-xdp" \
+    "--transport xdp --address-interface tagged --generic-xdp"
+
+# foreign <name> <interface>: pings from there to the same address and port must not reach AF_XDP on VLAN 100.
+foreign() {
+    ip -n xdperon-a addr flush dev tagged
+    ip -n xdperon-a addr add 10.99.0.1/24 dev "$2"
+    ip -n xdperon-a neigh replace 10.99.0.2 dev "$2" lladdr \
+        "$(ip netns exec xdperon-b cat /sys/class/net/veth-b/address)"
+    ip netns exec xdperon-b "${PING}" pong --interface veth-b --transport xdp --address-interface tagged \
+        >"${OUT}/pong" 2>&1 &
+    PONG=$!
+    sleep 1
+    ip netns exec xdperon-a "${PING}" ping --interface veth-a --address-interface "$2" --peer 10.99.0.2 --rate 1000 \
+        --seconds 1 --warmup 0 >"${OUT}/ping" 2>&1 || true
+    kill "${PONG}"
+    wait "${PONG}" || fail "$1: pong's exit"
+    PONG=
+    grep -qE "sent [1-9][0-9]*, lost [1-9]" "${OUT}/ping" || fail "$1: no pings sent, or answered"
+    grep -q "replied 0," "${OUT}/pong" || fail "$1: was accepted"
+    ip -n xdperon-a addr flush dev "$2"
+    printf '%-28s %s\n' "$1" "not accepted"
+}
+ip -n xdperon-a link add link veth-a name foreign type vlan id 200
+ip -n xdperon-a link set foreign up
+foreign "from another VLAN" foreign
+foreign "from no VLAN" veth-a
+ip -n xdperon-a link del foreign
+
+ip -n xdperon-b link add link tagged name inner type vlan id 7
+ip -n xdperon-b addr add 10.96.0.2/24 dev inner
+if ip netns exec xdperon-b timeout 5 "${PING}" pong --interface veth-b --transport xdp --address-interface inner \
+    >"${OUT}/vlan" 2>&1 || ! grep -q "inner is on a VLAN within a VLAN" "${OUT}/vlan"; then
+    fail "a VLAN within a VLAN was not refused"
+fi
+ip -n xdperon-a link del tagged
 ip -n xdperon-b link del tagged
+ip -n xdperon-a addr add 10.99.0.1/24 dev veth-a
+ip -n xdperon-b addr add 10.99.0.2/24 dev veth-b
 
 if ip netns exec xdperon-b timeout 5 "${PING}" pong --interface veth-b --transport xdp --generic-xdp --copy off \
     >"${OUT}/both" 2>&1 || ! grep -q "generic XDP always copies" "${OUT}/both"; then

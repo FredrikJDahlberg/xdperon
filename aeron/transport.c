@@ -417,7 +417,7 @@ static bool is_card_back(const struct card* card)
 {
     uint32_t ip;
     return is_interface_up(card->name) && find_interface_ip(engine.address_interface, &ip) && ip == engine.ip &&
-           !is_behind_vlan(engine.address_interface, card->name);
+           find_vlan(engine.address_interface, card->name) == engine.options.vlan;
 }
 
 // A thread of its own, as opening takes long enough to hold all channels up. The old sockets are closed first, as the
@@ -621,11 +621,13 @@ static int open_engine(aeron_driver_context_t* context)
         return -1;
     }
 
-    if (is_behind_vlan(address_interface, interface))
+    const int vlan = find_vlan(address_interface, interface);
+    if (vlan < 0)
     {
-        AERON_SET_ERR(EINVAL, "%s is on a VLAN, whose tags AF_XDP on %s cannot carry", address_interface, interface);
+        AERON_SET_ERR(EINVAL, "%s is on a VLAN within a VLAN, which AF_XDP cannot carry", address_interface);
         return -1;
     }
+    options.vlan = (uint16_t)vlan;
 
     memset(&engine, 0, sizeof(engine));
     engine.bond_active = -1;

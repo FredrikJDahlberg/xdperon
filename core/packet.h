@@ -13,6 +13,7 @@ extern "C" {
 
 #define PACKET_MAC_LENGTH 6
 #define PACKET_HEADER_LENGTH 42 // Ethernet 14, IPv4 20, UDP 8
+#define PACKET_TAG_LENGTH 4     // of a VLAN
 
 // Addresses and ports are in network byte order.
 struct packet_address
@@ -33,6 +34,13 @@ bool packet_parse(uint8_t* frame, size_t frame_length, struct packet_address* fr
 
 // Whether the checksums of a datagram that packet_parse has read are right. A sender may leave UDP's out.
 bool packet_intact(const uint8_t* frame);
+
+// Puts a VLAN's tag into a frame that was written at frame + PACKET_TAG_LENGTH. It then starts at frame.
+void packet_tag(uint8_t* frame, uint16_t vlan);
+
+// Takes the tag out of a frame, if it has one. Returns where the frame starts then, and changes the length. The VLAN is
+// 0 without a tag.
+uint8_t* packet_untag(uint8_t* frame, size_t* length, uint16_t* vlan);
 
 // The UDP checksum, in network byte order, over the pseudo-header, header and payload: 0 when the stored checksum is right.
 uint16_t packet_udp_checksum(const uint8_t* ip_header, size_t udp_length);

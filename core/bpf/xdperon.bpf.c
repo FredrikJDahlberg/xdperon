@@ -14,6 +14,7 @@
 #include <bpf/bpf_helpers.h>
 
 #define MAX_QUEUES 256
+#define VLAN_ID_MASK 0x0fff     // of a tag, whose other bits are a priority
 #define IP_FRAGMENT_MASK 0x3fff // more-fragments and the offset
 #define MAX_FRAME 3840          // what a 4,096-byte frame has room for after the kernel's headroom: see xsk.c
 
@@ -30,7 +31,13 @@ struct endpoint
 {
     __u32 ip;
     __u16 port;
-    __u16 zero;
+    __u16 vlan; // 0 without a tag
+};
+
+struct tag
+{
+    __u16 control;
+    __u16 protocol; // of what follows
 };
 
 struct
@@ -67,16 +74,27 @@ int xdperon(struct xdp_md* ctx)
     void* end = (void*)(long)ctx->data_end;
 
     const struct ethhdr* eth = data;
-    const struct iphdr* ip = (const void*)(eth + 1);
+    const struct tag* tag = (const void*)(eth + 1);
+    if ((const void*)(tag + 1) > end)
+    {
+        return XDP_PASS;
+    }
+    // A card that takes the tag off tells only the kernel, so the datagram matches no address on a VLAN, and is left to
+    // the kernel.
+    const int tagged = eth->h_proto == bpf_htons(ETH_P_8021Q);
+    const __u16 protocol = tagged ? tag->protocol : eth->h_proto;
+    const struct iphdr* ip = tagged ? (const void*)(tag + 1) : (const void*)(eth + 1);
     const struct udphdr* udp = (const void*)(ip + 1);
-    if ((const void*)(udp + 1) > end || eth->h_proto != bpf_htons(ETH_P_IP) || ip->version != 4 || ip->ihl != 5 ||
+    if ((const void*)(udp + 1) > end || protocol != bpf_htons(ETH_P_IP) || ip->version != 4 || ip->ihl != 5 ||
         ip->protocol != IPPROTO_UDP || (ip->frag_off & bpf_htons(IP_FRAGMENT_MASK)) != 0 ||
         data + MAX_FRAME < end) // without CAP_PERFMON the kernel refuses to subtract them
     {
         return XDP_PASS;
     }
 
-    const struct endpoint endpoint = { .ip = ip->daddr, .port = udp->dest };
+    const struct endpoint endpoint = { .ip = ip->daddr,
+                                       .port = udp->dest,
+                                       .vlan = tagged ? tag->control & bpf_htons(VLAN_ID_MASK) : 0 };
     if (!bpf_map_lookup_elem(&endpoints, &endpoint))
     {
         return XDP_PASS;

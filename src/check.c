@@ -222,15 +222,31 @@ static void check_address(struct settings* settings)
                  ? ". It belongs to another interface: name that one with --address-interface"
                  : "");
     }
-    else if (is_behind_vlan(other, interface))
-    {
-        FAIL("address: %s is on a VLAN, whose tags AF_XDP on %s cannot carry", other, interface);
-    }
     else
     {
         const uint8_t* ip = (const uint8_t*)&settings->transport.local_ip;
         OK("address: %u.%u.%u.%u of %s", ip[0], ip[1], ip[2], ip[3], other);
     }
+}
+
+static void check_vlan(struct settings* settings)
+{
+    const char* interface = settings->transport.interface;
+    const int vlan = find_vlan(settings->address_interface, interface);
+    if (vlan < 0)
+    {
+        FAIL("VLAN: %s is on a VLAN within a VLAN, which AF_XDP cannot carry", settings->address_interface);
+    }
+    else if (vlan && strips_tags(interface))
+    {
+        FAIL("VLAN: %d, and %s takes the tags off before AF_XDP sees them: ethtool -K %s rxvlan off", vlan, interface,
+             interface);
+    }
+    else if (vlan)
+    {
+        OK("VLAN: %d", vlan);
+    }
+    settings->transport.vlan = (uint16_t)vlan;
 }
 
 static void check_mtu(const char* interface)
@@ -444,6 +460,7 @@ static uint32_t check_card(struct settings* settings, int kernel)
         return 0;
     }
     check_address(settings);
+    check_vlan(settings);
     check_mtu(settings->transport.interface);
     const uint32_t queues = check_queues(&settings->transport);
     check_xdp(&settings->transport, kernel);
@@ -501,7 +518,7 @@ int main(int argc, char** argv)
     {
         for (int i = 0; i < count; ++i)
         {
-            settings.transport.interface = cards[i];
+            settings.transport.interface = cards[i]; // on the same VLAN as the others
             check_opening(&settings.transport);
         }
     }

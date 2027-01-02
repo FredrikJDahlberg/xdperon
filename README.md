@@ -152,10 +152,10 @@ sudo build/xdperon-ping ping --interface ens5 --transport xdp --peer 10.0.0.12 -
   Leave it out with zero-copy on ENA, where it is slower: the program's own loop already runs that processing.
 - **`--copy off`** refuses to run without zero-copy. The first line printed says which mode was bound.
 - **`--address-interface NAME`** is for a network card whose packets belong to another interface, which has the IP
-  address, such as a port of a bridge. `--interface` is then the card, where the program is attached, and this the other.
-  An address on a VLAN of the card is refused: AF_XDP would send without the tag. So is a bond as `--interface`, where
-  all that arrives would be lost. Give its active port, and the bond as the address's interface. Aeron's transport does
-  take a bond, and [follows it](#with-a-bond).
+  address, such as a port of a bridge. `--interface` is then the card, where the program is attached, and this the
+  other. Or it is a [VLAN](#with-a-vlan) of the card, as in `--interface ens5 --address-interface ens5.100`. A bond as
+  `--interface` is refused, as all that arrives would be lost. Give its active port, and the bond as the address's
+  interface. Aeron's transport does take a bond, and [follows it](#with-a-bond).
 - `build/xdperon-ping --help` lists the rest.
 
 The two sides are independent, so `udp` on one and `xdp` on the other works too.
@@ -297,6 +297,21 @@ meanwhile. Each change is in Aeron's error log.
 - The driver's counters are the sums of all ports, and the state is that of the one in use.
 
 **This was tested on virtual links only**, with every byte of a stream compared, and not on real network cards.
+
+### With a VLAN
+
+Name the card, or the bond, in `XDPERON_INTERFACE` and the VLAN's interface in `XDPERON_ADDRESS_INTERFACE`, as in
+`XDPERON_INTERFACE=ens5 XDPERON_ADDRESS_INTERFACE=ens5.100`. xdperon finds the VLAN's number, and sends and receives with
+its tag. None of this is needed where the switch adds and takes off the tags, and the host sees none.
+
+- **The network card must leave the tags on what it receives**: `ethtool -K ens5 rxvlan off`, for each port of a bond.
+  xdperon refuses to start otherwise. If it is turned on later, the kernel carries everything.
+- Only datagrams with the VLAN's tag are taken. Those of other VLANs or without a tag are left to the kernel, even if
+  they are for the same address and port.
+- The tag's priority is always 0, whatever the interface's `egress-qos-map` says.
+- A VLAN within a VLAN is refused. One of the protocol 802.1ad is not noticed, and the kernel carries everything.
+
+**This was tested on virtual links only**, and not on real network cards.
 
 ### Which channels are left to the kernel
 

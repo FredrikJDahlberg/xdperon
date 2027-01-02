@@ -387,11 +387,12 @@ static struct arguments parse_arguments(int argc, char** argv)
     {
         fail("cannot read the IPv4 address of %s: %s", arguments.address_interface, strerror(errno));
     }
-    if (arguments.xdp && is_behind_vlan(arguments.address_interface, arguments.transport.interface))
+    const int vlan = find_vlan(arguments.address_interface, arguments.transport.interface);
+    if (arguments.xdp && vlan < 0)
     {
-        fail("%s is on a VLAN, whose tags AF_XDP on %s cannot carry", arguments.address_interface,
-             arguments.transport.interface);
+        fail("%s is on a VLAN within a VLAN, which AF_XDP cannot carry", arguments.address_interface);
     }
+    arguments.transport.vlan = (uint16_t)vlan;
     return arguments;
 }
 
