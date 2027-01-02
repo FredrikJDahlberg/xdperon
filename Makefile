@@ -13,7 +13,7 @@ TOOL := src/tool.c src/histogram.c
 TOOL_HEADERS := src/tool.h src/histogram.h
 SOURCES := src/main.c src/udp.c $(TOOL)
 
-all: $(CORE_LIBRARY) $(BUILD)/xdperon-ping
+all: $(CORE_LIBRARY) $(BUILD)/xdperon-ping $(BUILD)/xdperon-check
 
 $(BUILD) $(BUILD)/core:
 	mkdir -p $@
@@ -35,6 +35,9 @@ $(CORE_LIBRARY): $(CORE:%=$(BUILD)/core/%.o)
 
 $(BUILD)/xdperon-ping: $(SOURCES) $(wildcard src/*.h) $(CORE_HEADERS) $(CORE_LIBRARY)
 	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE $(SOURCES) $(CORE_LIBRARY) -o $@ -lxdp -lbpf
+
+$(BUILD)/xdperon-check: src/check.c $(TOOL) $(TOOL_HEADERS) $(CORE_HEADERS) $(CORE_LIBRARY)
+	$(CC) $(ALL_CFLAGS) -D_GNU_SOURCE src/check.c $(TOOL) $(CORE_LIBRARY) -o $@ -lxdp -lbpf
 
 # The example of a program on the core alone.
 $(BUILD)/datagrams: examples/datagrams.c $(CORE_HEADERS) $(CORE_LIBRARY)
@@ -87,9 +90,9 @@ aeron-mismatched:
 	$(MAKE) aeron BUILD=$(BUILD)/mismatched AERON_VERSION=0.0.0
 
 # From the sources, not the library, so that the memory checker covers the core.
-$(BUILD)/socket: test/socket.c test/contents.h core/packet.c core/xsk.c $(CORE_HEADERS) $(BUILD)/xdperon.bpf.o
+$(BUILD)/socket: test/socket.c test/contents.h core/neighbour.c core/packet.c core/xsk.c $(CORE_HEADERS) $(BUILD)/xdperon.bpf.o
 	$(CC) $(ALL_CFLAGS) $(SANITIZE) -D_GNU_SOURCE -DXDP_OBJECT='"$(BUILD)/xdperon.bpf.o"' \
-		test/socket.c core/packet.c core/xsk.c -o $@ -lxdp -lbpf
+		test/socket.c core/neighbour.c core/packet.c core/xsk.c -o $@ -lxdp -lbpf
 
 # The unit tests need no Linux headers.
 unit: | $(BUILD)
@@ -100,6 +103,7 @@ check: unit
 	docker build -t xdperon:local .
 	docker run --rm --privileged xdperon:local test/namespaces.sh build/xdperon-ping build/socket \
 		build/datagrams
+	docker run --rm --privileged xdperon:local test/check.sh build/xdperon-check build/xdperon-ping
 
 clean:
 	rm -rf $(BUILD)

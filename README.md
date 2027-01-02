@@ -116,11 +116,28 @@ On a Linux host:
 
 ```sh
 sudo apt-get install clang gcc make libbpf-dev libxdp-dev linux-libc-dev
-make                      # build/xdperon-ping and build/libxdperon.a
+make                      # build/xdperon-check, build/xdperon-ping and build/libxdperon.a
 ```
 
 It needs root, or [three capabilities](doc/ordinary-user.md), for loading the XDP program, and Linux 5.11 or later for
 `--busy-poll` with AF_XDP.
+
+## Checking a host
+
+`xdperon-check` tells whether AF_XDP will work on an interface, and what to do if not:
+
+```sh
+sudo build/xdperon-check --interface ens5
+```
+
+It looks at the kernel, the privileges, the memory that may be locked, the address, a VLAN or bond, the MTU, the queues,
+and whether an XDP program is there already. It exits with 1 when something would keep xdperon from starting. Without
+options it takes the `XDPERON_` variables of [Aeron's transport](#with-aeron), so run it as the same user and with the
+same settings as the driver.
+
+It changes nothing. What the network card's driver can do, it knows only from what that driver says. **`--open` tells
+for certain**: it opens AF_XDP and closes it again, which can interrupt the interface for a moment, so do not use it on
+a host at work.
 
 ## Measuring with xdperon-ping
 
@@ -136,7 +153,9 @@ sudo build/xdperon-ping ping --interface ens5 --transport xdp --peer 10.0.0.12 -
 - **`--copy off`** refuses to run without zero-copy. The first line printed says which mode was bound.
 - **`--address-interface NAME`** is for a network card whose packets belong to another interface, which has the IP
   address, such as a port of a bridge. `--interface` is then the card, where the program is attached, and this the other.
-  An address on a VLAN of the card is refused: AF_XDP would send without the tag.
+  An address on a VLAN of the card is refused: AF_XDP would send without the tag. So is a bond as `--interface`, where
+  all that arrives would be lost. Give its active port, and the bond as the address's interface; AF_XDP does not move to
+  another port with the bond.
 - `build/xdperon-ping --help` lists the rest.
 
 The two sides are independent, so `udp` on one and `xdp` on the other works too.
